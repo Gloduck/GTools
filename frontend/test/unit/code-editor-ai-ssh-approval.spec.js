@@ -77,6 +77,54 @@ function commandCalls(connection, suffix = '', overrides = {}) {
     ];
 }
 
+test('SFTP 查询能用提交返回的 ID 单独跟踪任务，并与状态筛选组合', async ({page}) => {
+    await installSshMock(page);
+    let finishDownload;
+    const downloadGate = new Promise((resolve) => { finishDownload = resolve; });
+    await page.route('**/api/ssh/sftp/download?**', async (route) => {
+        await downloadGate;
+        await route.fulfill({status: 200, contentType: 'application/octet-stream', body: 'ok'});
+    });
+    const requests = [];
+    const call = (id, name, args) => ({type: 'function_call', call_id: id, name, arguments: JSON.stringify(args)});
+    const getResult = (body, id) => JSON.parse(body.input.find((item) => item.type === 'function_call_output' && item.call_id === id).output);
+    let taskId;
+    await page.route('https://api.openai.com/v1/responses', async (route) => {
+        const body = route.request().postDataJSON();
+        requests.push(body);
+        if (requests.length === 1) {
+            await respondToAi(route, {output: ['a', 'b'].map((id) => call(id, 'sftp_download_file', {
+                connection: 'ssh-test', remote_path: '/' + id, local_path: id + '.txt',
+            }))});
+        } else if (requests.length === 2) {
+            taskId = getResult(body, 'a').task_id;
+            await respondToAi(route, {output: [
+                call('one', 'sftp_list_tasks', {task_id: taskId, status: 'running'}),
+                call('all', 'sftp_list_tasks', {}),
+                call('wrong-state', 'sftp_list_tasks', {task_id: taskId, status: 'completed'}),
+                call('unknown', 'sftp_list_tasks', {task_id: 'absent'}),
+            ]});
+        } else {
+            await respondToAi(route, {output_text: '查询完成', output: []});
+        }
+    });
+    try {
+        await page.goto('/codeEditor');
+        await page.addLocatorHandler(page.getByRole('dialog').filter({hasText: /持久存储/}), (dialog) =>
+            dialog.getByRole('button', {name: '确定'}).click());
+        await page.getByRole('button', {name: '打开浏览器文件夹', exact: true}).click();
+        await sendAiPrompt(page);
+        await expect(page.locator('.ai-message-assistant')).toContainText('查询完成');
+        expect(taskId).toBeTruthy();
+        expect(getResult(requests[2], 'one').tasks.map((task) => task.task_id)).toEqual([taskId]);
+        expect(getResult(requests[2], 'all').tasks).toHaveLength(2);
+        for (const id of ['wrong-state', 'unknown']) expect(getResult(requests[2], id).tasks).toEqual([]);
+    } finally {
+        finishDownload();
+        await page.unrouteAll({behavior: 'wait'});
+    }
+});
+
 async function respondToAi(route, response) {
     await route.fulfill({status: 200, headers: {'content-type': 'text/event-stream'},
         body: `data: ${JSON.stringify({type: 'response.completed', response})}\n\ndata: [DONE]\n\n`});

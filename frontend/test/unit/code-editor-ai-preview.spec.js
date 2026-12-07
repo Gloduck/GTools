@@ -143,6 +143,25 @@ test('可选预览数值 null 使用默认值，自由 JSON 保留 null', async 
     expect(evaluate.parameters.required).toContain('code');
 });
 
+test('JavaScript 参考资料只在请求时返回，并带上当前运行限制', async ({page}) => {
+    const ai = await setup(page);
+    const {results} = await ai.run([
+        ['get_tool_availability', {names: ['run_javascript']}],
+        ['get_tool_availability', {names: ['run_javascript', 'ask_user'], include_reference: true}],
+    ]);
+    expect(results[0].tools[0]).not.toHaveProperty('reference');
+    expect(results[0].tools[0].capabilities.files).toBe(true);
+    const [javascript, question] = results[1].tools;
+    expect(question).not.toHaveProperty('reference');
+    expect(javascript.reference.guide).toContain('UNSUPPORTED_ESM_CYCLE');
+    expect(javascript.reference.guide).toContain('jpeg-js@0.4.4');
+    expect(javascript.reference.limits.execution_requests).toBeGreaterThan(0);
+    expect(javascript.reference.limits.read_bytes).toBeGreaterThan(0);
+    const definition = ai.requests[0].tools.find((tool) => tool.name === 'run_javascript');
+    expect(definition.description).toContain('include_reference');
+    expect(definition.description).not.toContain('UNSUPPORTED_ESM_CYCLE');
+});
+
 test('entry_file 可搭配 code null，GET 接受 body null 但拒绝空字符串', async ({page}) => {
     let proxyRequests = 0;
     await page.route('**/api/requestProxy/**', async (route) => {
@@ -314,12 +333,14 @@ test('截图拒绝非法路径和暂存失败，不覆盖文件也不附加失�
             return stageBlob.call(this, path, ...args);
         };
     });
-    const {results, images} = await ai.run([
-        ...['/tmp/a.png', 'C:\\temp\\a.png', 'https://example.com/a.png', '../a.png', 'image.jpg', null, 12, 'existing.png', 'blocked.png'].map((path) => ['preview_screenshot', {path}]),
+    const {results: [attachment, ...rejected], images} = await ai.run([
+        ['preview_screenshot', {path: null}],
+        ...['/tmp/a.png', 'C:\\temp\\a.png', 'https://example.com/a.png', '../a.png', 'image.jpg', 12, 'existing.png', 'blocked.png'].map((path) => ['preview_screenshot', {path}]),
     ]);
-    expect(results.every((result) => result.ok === false)).toBe(true);
-    expect(results.at(-1).summary).toContain('测试暂存失败');
-    expect(images).toHaveLength(0);
+    expect(attachment.ok).toBe(true);
+    expect(rejected.every((result) => result.ok === false)).toBe(true);
+    expect(rejected.at(-1).summary).toContain('测试暂存失败');
+    expect(images).toHaveLength(1);
     expect(await readFile(page, 'existing.png')).toBe('existing-file-content');
     expect(await readFile(page, 'blocked.png')).toBeNull();
     // 复用文件暂存流程的错误提示，关闭提示后确认没有残留变更。

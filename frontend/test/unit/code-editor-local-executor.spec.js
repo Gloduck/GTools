@@ -389,7 +389,7 @@ test('场景：AI 指定读取量并续读，Unicode 正文和解码损失标记
     expect(results[1]).toMatchObject({ok: true, output: '😀��', has_more: false, exit_code: 0, decoding_loss: true});
     expect(results.map((item) => item.output).join('')).toBe('中文😀��');
     const schema = requests[0].tools.find((tool) => tool.name === 'read_executor_task').parameters.properties;
-    expect(schema.max_chars).toMatchObject({type: 'integer', minimum: 1, maximum: 20000});
+    expect(schema.max_chars).toMatchObject({type: ['integer', 'null'], minimum: 1, maximum: 20000});
 });
 
 test('场景：拒绝本机命令授权后不提交执行任务', async ({page}) => {
@@ -939,7 +939,7 @@ test('本地命令在途时打断保留任务标识与取消快照，续轮不�
     expect(result.task_id).toBe(id);
     expect(result.output).toContain('started-before-interrupt');
     expect(result.cancel_requested).toBe(true);
-    expect(['running', 'cancelled', 'failed', 'completed']).toContain(result.status);
+    expect(['running', 'cancelling', 'cancelled', 'failed', 'completed']).toContain(result.status);
 });
 
 test('session 任务摘要跨新一轮保留真实游标，列表仅返回元数据并可续读和取消', async ({page}) => {

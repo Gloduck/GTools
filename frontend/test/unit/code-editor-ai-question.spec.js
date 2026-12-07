@@ -28,6 +28,20 @@ test('AI ask_user 工具支持用户输入自定义答案', async ({page}) => {
     expect(result.custom).toBe(true);
 });
 
+for (const [label, fields] of [['省略选项', {}], ['空列表', {options: []}], ['null', {options: null}]]) {
+    test(`AI ask_user 纯文本提问支持${label}`, async ({page}) => {
+        const {dialog, requests} = await openQuestion(page, 'zh-CN', {question: '需要使用哪个目录？', ...fields});
+        const definition = requests[0].tools.find((tool) => tool.name === 'ask_user');
+        expect(definition.parameters.required).toEqual(['question']);
+        await expect(dialog.locator('.editor-dialog-question-options')).toHaveCount(0);
+        await expect(dialog.getByRole('button', {name: '提交答案'})).toBeDisabled();
+        await dialog.getByRole('textbox', {name: '你的回答'}).fill('src');
+        await dialog.getByRole('button', {name: '提交答案'}).click();
+        await expect(page.locator('.ai-message-assistant')).toContainText('已记录你的选择。');
+        expect(getToolResult(requests)).toMatchObject({answer: 'src', selected_option: null, custom: true});
+    });
+}
+
 test('AI ask_user 主动取消保留取消事实且不伪造答案', async ({page}) => {
     const {dialog, requests} = await openQuestion(page);
     await dialog.getByRole('button', {name: '取消', exact: true}).click();
@@ -73,7 +87,13 @@ test('AI ask_user 弹框按会话隔离', async ({page}) => {
     await expect(dialog).toContainText('会话 A 的问题');
 });
 
-async function openQuestion(page, locale = 'zh-CN') {
+async function openQuestion(page, locale = 'zh-CN', question = {
+    question: '选择实现语言',
+    options: [
+        {label: '使用 TypeScript', description: '类型更严格'},
+        {label: '使用 JavaScript', description: '配置更简单'},
+    ],
+}) {
     const requests = [];
     await page.addInitScript((locale) => {
         localStorage.setItem('ui-locale', locale);
@@ -90,13 +110,7 @@ async function openQuestion(page, locale = 'zh-CN') {
                     id: 'function-call-1',
                     call_id: 'call-1',
                     name: 'ask_user',
-                    arguments: JSON.stringify({
-                        question: '选择实现语言',
-                        options: [
-                            {label: '使用 TypeScript', description: '类型更严格'},
-                            {label: '使用 JavaScript', description: '配置更简单'},
-                        ],
-                    }),
+                    arguments: JSON.stringify(question),
                 }],
             }
             : {output_text: '已记录你的选择。', output: []};

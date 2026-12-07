@@ -20,7 +20,6 @@ export function makeOptionalToolParametersNullable(schema, optional = false) {
     }
     if (isSchema(schema.items)) result.items = makeOptionalToolParametersNullable(schema.items);
     if (optional && !allowsNull(schema)) {
-        result.description = [schema.description, 'Omit or pass null to leave this parameter unspecified.'].filter(Boolean).join(' ');
         if (schema.type !== undefined) {
             const types = Array.isArray(schema.type) ? schema.type : [schema.type];
             result.type = [...new Set([...types, 'null'])];

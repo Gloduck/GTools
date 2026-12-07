@@ -368,14 +368,14 @@
                   <h2 id="ai-interaction-dialog-title">{{ activeAiSession.interactionDialog.title }}</h2>
                 </div>
                 <p class="editor-dialog-message">{{ activeAiSession.interactionDialog.message }}</p>
-                <div v-if="activeAiSession.interactionDialog.mode === 'question'" class="editor-dialog-question-options">
+                <div v-if="activeAiSession.interactionDialog.mode === 'question' && activeAiSession.interactionDialog.options.length" class="editor-dialog-question-options">
                   <button v-for="option in activeAiSession.interactionDialog.options" :key="option.label" type="button" class="editor-dialog-choice" :class="{ selected: activeAiSession.interactionDialog.selectedOption?.label === option.label }" @click="selectAiInteractionOption(activeAiSession, option)">
                     <strong>{{ option.label }}</strong>
                     <small v-if="option.description">{{ option.description }}</small>
                   </button>
                 </div>
                 <label v-if="activeAiSession.interactionDialog.mode === 'question'" class="editor-dialog-input-row">
-                  <span>{{ tr('ai.askUser.customAnswerLabel') }}</span>
+                  <span>{{ tr(activeAiSession.interactionDialog.options.length ? 'ai.askUser.customAnswerLabel' : 'ai.askUser.answerLabel') }}</span>
                   <textarea ref="aiInteractionInput" v-model="activeAiSession.interactionDialog.customValue" rows="3" :placeholder="tr('ai.askUser.customAnswerPlaceholder')" autocomplete="off" spellcheck="false" @input="activeAiSession.interactionDialog.selectedOption = null" @keydown="handleAiQuestionKeydown($event, activeAiSession)"></textarea>
                 </label>
                 <label v-else-if="activeAiSession.interactionDialog.commandAction" class="editor-dialog-input-row">
@@ -1095,6 +1095,7 @@ import { normalizeCommandWhitelist, normalizeMainCommands, normalizeCommandAppro
 import { reviewAiCommand } from "@/shared/ai-command-review.js";
 import { createAiClient, getResponseText } from "@/shared/ai/client.js";
 import { makeOptionalToolParametersNullable, normalizeToolArguments } from "@/shared/ai/tool-parameters.js";
+import aiJavaScriptReference from "@/shared/ai/javascript-reference.md?raw";
 import { normalizeLocalCommand, isLocalTaskFinished, buildLocalStartupCommand, normalizeExecutorListenAddress, normalizeLocalExecutorSettings, normalizeExecutorToken, buildLocalConnectionDraft } from "@/shared/local-executor/client.js";
 import { runAiNodeWorker } from "@/shared/ai-node-worker.js";
 import { runFilterScript } from "@/shared/filter-script-worker.js";
@@ -1260,6 +1261,9 @@ const AI_GLOBAL_PROMPT_MAX_CHARS = 4000;
 const AI_TOOL_OUTPUT_MIN_CHARS = 1000;
 const AI_TOOL_OUTPUT_DEFAULT_MAX_CHARS = 5000;
 const AI_TOOL_OUTPUT_HARD_MAX_CHARS = 20000;
+const AI_TOOL_MAX_READ_FILES = 20;
+const AI_TOOL_MAX_EDITS = 50;
+const AI_TOOL_SEARCH_MAX_NODES = 2000;
 const AI_TOOL_SEARCH_LINE_MAX_CHARS = 240;
 const AI_JAVASCRIPT_DEFAULT_TIMEOUT_MS = 30_000;
 const AI_JAVASCRIPT_MAX_TIMEOUT_MS = 60 * 60 * 1000;
@@ -7182,6 +7186,7 @@ function getAgentInstructions() {
     "Follow security best practices. Never introduce code that exposes, logs, or commits secrets, keys, or credentials.",
     "Do not add code comments unless they are needed to explain non-obvious behavior or the user asks for them.",
     "When multiple independent tool calls are needed and their inputs are already known, issue those tool calls together in the same response instead of one per round. Prefer batch tools when available to reduce latency and token usage.",
+    "Optional typed tool parameters can be omitted or passed as null. Arbitrary JSON payloads preserve null values.",
     "Use loadDocument when the user or workspace instructions ask to load documents into context, or when a referenced coding standard or specification will guide the task. Reuse full text already in the instructions or session document snapshots. Batch the remaining workspace paths and HTTP(S) URLs. For one-off file or HTTP lookups, read_file or request_proxy is sufficient.",
     "Judge completion by the outcome the user requested. When asked to act, carry out the work with available tools, follow their approval flows, and verify the result. After a recoverable failure, adjust your approach and continue within the authorized scope. If you cannot make further progress, explain what is blocking completion.",
     "Make focused tool calls and reuse results that already establish the facts you need. For simple lookups or potentially large results, set available output limits to the minimum needed to complete the task.",
@@ -7394,121 +7399,53 @@ function getAiToolDefinitions() {
 }
 
 function getAiAllToolDefinitions() {
+  const fileReadCharLimit = { type: "integer", minimum: AI_TOOL_OUTPUT_MIN_CHARS, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, default: AI_TOOL_OUTPUT_DEFAULT_MAX_CHARS };
   const reasonLanguage = getCurrentLocale() === "zh-CN" ? "Chinese" : "English";
   const reasonDescription = `In ${reasonLanguage}, briefly describe what this call does. If it will modify files or configuration, or change remote resources through network requests, you must specify the affected targets and what will change, including changes made by scripts, subcommands, and network requests.`;
+  const commandApprovalDescription = "Follow the connection approval policy. With auto_review each command, including whitelisted ones, is reviewed against user authorization, command and target without tool history; inconclusive reviews go to the user. Otherwise auto_approve runs directly; with both off, high-risk or non-whitelisted commands require approval. Only the user changes these settings. Use the built-in approval flow and never bypass a rejection.";
   return [
-    { type: "function", name: "get_tool_availability", description: aiToolDescription(
-      "Check current AI tool availability and requirement status.",
-      "Use this when you are unsure whether workspace, preview, backend, SSH, or SFTP related tools are currently usable. This tool does not return parameter schemas; use each tool's own description and parameters directly.",
-      "All tools are visible to you, but tools with unmet requirements will fail if called. Prefer checking availability before using tools that depend on workspace, backend, or exposed SSH settings."
-    ), parameters: { type: "object", properties: { names: { type: "array", items: { type: "string" }, description: "Optional tool names to check. Omit to return all tools." } } } },
-    { type: "function", name: "load_credentials", requirements: ["workspace"], description: aiToolDescription(
-      "Load single-line KEY=VALUE credentials from a workspace text file.",
-      "Credential values are kept in memory. Later loads override earlier values with the same Key. The result returns Key names and source paths, never values."
-    ), parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative credential file path." } }, required: ["path"] } },
-    { type: "function", name: "list_credentials", requirements: ["workspace"], description: aiToolDescription(
-      "List the currently active credential Keys and their source files.",
-      "Credential values are never returned."
-    ), parameters: { type: "object", properties: {} } },
+    { type: "function", name: "get_tool_availability", description: "Check tools whose availability is unclear or may have changed since the workspace context. Optionally fetch the run_javascript reference.", parameters: { type: "object", properties: {
+      names: { type: "array", items: { type: "string" }, description: "Tool names to check. Omit for all." },
+      include_reference: { type: "boolean", description: "Include the run_javascript module examples, supported APIs and current limits when that tool is selected. Defaults to false." }
+    } } },
+    { type: "function", name: "load_credentials", requirements: ["workspace"], description: "Load single-line KEY=VALUE entries from a workspace file into memory. Later loads replace matching keys. Only names and sources are returned. Pass key names in run_javascript.credentials or request_proxy.credentials; SSH and executor shells do not inherit them.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative credential file path." } }, required: ["path"] } },
+    { type: "function", name: "list_credentials", requirements: ["workspace"], description: "List loaded credential key names and source files. Values stay private.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "run_javascript", description: aiToolDescription(
-      "Execute a complete JavaScript program in an isolated browser Worker for computation, data transformation, network requests, and declared workspace file processing. The runtime implements a documented subset of Node.js APIs, not a complete Node.js environment. Do not assume that an unlisted module or method is available.",
-      "Choose an explicit format for generated code instead of relying on inference. CommonJS uses require() and module.exports; generated async CommonJS must execute and export its entry Promise with module.exports = main() so the task runs and is awaited. Do not use module.exports = main or module.exports = async () => {...}; those forms only export a function without executing the task. ESM uses import, export, and top-level await; use export default await main() when returning one async result. UMD returns module.exports when available, otherwise its detected global export. A global script must expose returned values through globalThis.",
-      "Do not mix CommonJS and ESM syntax. CommonJS does not support import(). ESM dynamic import() accepts only a string literal. Every require(), static import, and dynamic import() that must be prepared before execution must use a direct string literal, not a variable, template literal, or concatenated string. Do not catch and ignore entry errors. Handle an error only when the script can recover; otherwise let it reject or throw. To mark an explicit failure, set a nonzero process.exitCode or call process.exit() with a nonzero code.",
-      "If a package's ESM graph fails specifically with UNSUPPORTED_ESM_CYCLE and the package also exports CommonJS, retry that package with format commonjs and require(). Do not switch formats for unrelated syntax, dependency, or runtime errors.",
-      "Relative modules, JSON, workspace node_modules, npm Registry packages, and HTTP/HTTPS modules are supported. Workspace code should use ordinary bare package names and declare Registry packages missing from the workspace through dependencies. Runtime-specific npm: and direct HTTP/HTTPS module specifiers are for temporary inline code and should not be written into workspace files unless the user explicitly requests that format. Prefer version-pinned, browser-compatible packages with small dependency trees. For small tasks, prefer a pinned single-file CDN build; use an npm package when its complete module or resource set is needed. Do not assume that an arbitrary npm entry point works in a browser Worker.",
-      [
-        "Dependency usage examples:",
-        "1. Workspace relative modules:",
-        "CommonJS: const helper = require(\"./helper.js\"); const config = require(\"./config.json\"); module.exports = helper(config);",
-        "ESM: import helper from \"./helper.js\"; import config from \"./config.json\"; export default helper(config);",
-        "Relative paths resolve from the importing module. For inline code, they resolve from resolve_from.",
-        "2. Packages already present in workspace node_modules:",
-        "CommonJS: const lodash = require(\"lodash\"); module.exports = lodash.chunk(input.values, 2);",
-        "ESM: import lodash from \"lodash\"; export default lodash.chunk(input.values, 2);",
-        "The runtime searches workspace node_modules using Node.js upward resolution; do not also declare an installed package in dependencies.",
-        "3. Download a missing npm Registry package by using a bare import in source and passing a pinned package root through dependencies:",
-        "CommonJS arguments: {\"format\":\"commonjs\",\"code\":\"const jpeg = require(\\\"jpeg-js\\\"); module.exports = typeof jpeg.encode;\",\"dependencies\":[\"jpeg-js@0.4.4\"]}",
-        "ESM arguments: {\"format\":\"module\",\"code\":\"import jpeg from \\\"jpeg-js\\\"; export default typeof jpeg.encode;\",\"dependencies\":[\"jpeg-js@0.4.4\"]}",
-        "Scoped subpath arguments: {\"format\":\"module\",\"code\":\"import value from \\\"@scope/package/subpath\\\"; export default value;\",\"dependencies\":[\"@scope/package@1.2.3\"]}",
-        "dependencies accepts package roots only. Put a package subpath in the source import, not in dependencies.",
-        "4. Inline code may use an npm: specifier directly:",
-        "CommonJS: const jpeg = require(\"npm:jpeg-js@0.4.4\"); module.exports = typeof jpeg.encode;",
-        "ESM: import jpeg from \"npm:jpeg-js@0.4.4\"; export default typeof jpeg.encode;",
-        "Scoped subpath: const feature = require(\"npm:@scope/package@1.2.3/subpath\");",
-        "5. CommonJS loading a pinned cdnjs single-file build:",
-        "const dayjs = require(\"https://cdnjs.cloudflare.com/ajax/libs/dayjs/1.11.13/dayjs.min.js\"); module.exports = dayjs(\"2026-07-26\").format(\"YYYY/MM/DD\");",
-        "cdnjs commonly serves UMD or global browser builds whose exports the runtime attempts to detect. Use a concrete versioned file URL, not latest.",
-        "6. ESM loading a pinned jsDelivr npm file:",
-        "import { nanoid } from \"https://cdn.jsdelivr.net/npm/nanoid@5.1.5/index.browser.js\"; export default nanoid(12);",
-        "Prefer an entry explicitly intended for ESM or browsers.",
-        "7. ESM loading esm.sh:",
-        "import dayjs from \"https://esm.sh/dayjs@1.11.13\"; export default dayjs(\"2026-07-26\").format(\"YYYY/MM/DD\");",
-        "8. HTTP modules:",
-        "CommonJS: const library = require(\"https://example.com/library/index.js\"); module.exports = library.run(input);",
-        "ESM: import library from \"https://example.com/library/index.mjs\"; export default await library.run(input);",
-        "A remote module's relative dependencies resolve recursively against that module's URL.",
-        "9. ESM string-literal dynamic import:",
-        "const module = await import(\"https://cdn.jsdelivr.net/npm/nanoid@5.1.5/index.browser.js\"); export default module.nanoid(12);",
-        "Do not pass a variable to import(). Switch CommonJS code that needs dynamic import to ESM.",
-      ].join("\n"),
-      "The virtual file system is rooted at the workspace. Module-relative paths resolve from the importing module, inline module-relative paths resolve from resolve_from, and relative node:fs paths resolve from cwd. Workspace modules referenced by static import or require are loaded automatically. Declare only ordinary data files read through node:fs or node:fs/promises in input_files. Scripts may create temporary files, but only changed files within output_files and output_directories are extracted; every other temporary file is discarded. Extracted files are staged in the editor and reach disk only when the user saves them. File deletion and empty-directory output are unsupported.",
-      "node:fs exposes promises, readFileSync, writeFileSync, statSync, existsSync, readdirSync, readFile, writeFile, createWriteStream, and a compatibility-only recursive mkdirSync; writes create missing parents automatically. node:fs/promises exposes access, readFile, writeFile, stat, readdir, mkdir, unlink, and rm. Do not use rename, createReadStream, file watchers, permission changes, file-descriptor operations, or other unlisted filesystem APIs.",
-      [
-        "Supported built-ins (the same names without node: are accepted as aliases):",
-        "- Core and data: node:assert, node:assert/strict, node:buffer, node:cluster, node:events, node:path, node:path/posix, node:process, node:punycode, node:querystring, node:string_decoder, node:tty, node:url, node:util, and node:util/types.",
-        "- Files and network: node:fs, node:fs/promises, node:http, and node:https.",
-        "- Streams, timers, and compression: node:stream, node:stream/promises, node:stream/web, node:timers, node:timers/promises, and node:zlib.",
-        "- Cryptography APIs: node:crypto exposes webcrypto, subtle, getRandomValues, randomBytes, randomFill, randomFillSync, randomInt, randomUUID, createHash, createHmac, timingSafeEqual, PBKDF2, HKDF, scrypt, createCipheriv, createDecipheriv, and createECDH.",
-        "- Hash algorithms: md5, sha1, sha224, sha256, sha384, sha512, sha512-224, sha512-256, sha3-224/256/384/512, shake128, shake256, ripemd160, blake2b512, and blake2s256. MD5 and SHA-1 are provided only for legacy compatibility and should not be used for new security-sensitive work.",
-        "- Cipher and ECDH algorithms: AES-128/192/256 in CBC, CTR, CFB, ECB, and GCM modes; ChaCha20-Poly1305; and ECDH curves prime256v1, secp256k1, secp384r1, and secp521r1. Cipher update() buffers input and final() returns the result. Authenticated ciphers support only 16-byte tags, AES-GCM IVs must be at least 8 bytes, scrypt maxmem is capped at 64 MiB, and symmetric CryptoKey/KeyObject inputs are unsupported.",
-        "node:process is limited to argv, env, cwd(), exit(), exitCode, and nextTick(). node:cluster exposes single-process primary-state metadata and event APIs for package-loading compatibility; creating worker processes and cluster IPC are unsupported. node:tty provides isatty() and reports false because the Worker has no terminal. node:http provides METHODS, STATUS_CODES, header validation, and minimal get/request; node:https provides only minimal get/request. Prefer fetch, and do not use setEncoding, resume, Agent, sockets, or connection-pool APIs. node:zlib supports buffered deflate/inflate, raw deflate/inflate, gzip/gunzip, and unzip APIs but not Brotli or full native streaming semantics.",
-        "Unsupported Node features include child_process, os, worker_threads, net, tls, dns, native extensions, RSA/DSA signing, PEM/KeyObject/certificate APIs, CommonJS import(), variable dynamic imports, and cyclic ESM dependencies.",
-      ].join("\n"),
-      "During execution, fetch, XMLHttpRequest, node:http, and node:https share request-count, per-response-size, cumulative-download-size, and timeout limits. Requests use RequestProxy when the backend is available and otherwise use the browser network directly, which may still be blocked by CORS, DNS, TLS, or browser security policy. proxy_options.use_target_origin and proxy_options.use_target_referer make the backend synthesize source headers from each target URL. Do not set either option unless the user explicitly requests it; never enable them automatically to retry a failed, CORS-blocked, or XSRF-rejected request.",
-      [
-        "Runtime limits not represented directly by parameter schemas:",
-        `- dependency preparation: up to ${AI_JAVASCRIPT_MAX_PREPARE_REQUEST_COUNT} requests and a cumulative download budget independent from execution`,
-        `- script fetch, XMLHttpRequest, node:http, and node:https: up to ${AI_JAVASCRIPT_MAX_REQUEST_COUNT} requests in total`,
-        `- prepared virtual file system, including inputs, entry source, modules, and extracted packages: up to ${normalizeMemoryLimit(settings.maxMemoryReadBytes, DEFAULT_MAX_MEMORY_READ_BYTES)} bytes in total`,
-        `- each input and network response: up to ${normalizeMemoryLimit(settings.maxMemoryReadBytes, DEFAULT_MAX_MEMORY_READ_BYTES)} bytes; preparation and execution each receive their own cumulative download budget of the same size`,
-        `- each output and all outputs combined: up to ${normalizeMemoryLimit(settings.maxMemoryWriteBytes, DEFAULT_MAX_MEMORY_WRITE_BYTES)} bytes`,
-        `- console output: up to ${AI_JAVASCRIPT_MAX_LOGS} log entries`,
-        `- structured result collections: up to ${AI_JAVASCRIPT_MAX_RESULT_COLLECTION_ITEMS} entries each and ${AI_JAVASCRIPT_MAX_RESULT_DEPTH} levels deep`,
-      ].join("\n"),
-      "A successful call returns the script result, logs, and staged files. A failure returns ok: false with a structured error. Always check ok; logs or partially created temporary files do not mean that execution succeeded."
+      "Run a complete program in an isolated browser Worker with a subset of Node.js. Supply code or entry_file. For generated code set format explicitly: CommonJS returns module.exports = main(); ESM returns export default await main(). Use string literals for imports and require().",
+      "Read ordinary workspace files via declared inputs. Only changed declared outputs are staged for the user to save. Check ok for success. For supported APIs, dependency examples and limits, call get_tool_availability with names=[\"run_javascript\"] and include_reference=true."
     ), parameters: { type: "object", properties: {
       reason: { type: "string", description: reasonDescription },
-      code: { type: "string", maxLength: AI_JAVASCRIPT_MAX_CODE_CHARS, description: `Complete JavaScript module or script source, not a function body. Provide exactly one of code or entry_file. Set format explicitly for generated code. CommonJS returns through module.exports and generated async CommonJS should use module.exports = main(); ESM returns its module namespace and should use top-level await for async work. Up to ${AI_JAVASCRIPT_MAX_CODE_CHARS} characters.` },
-      entry_file: { type: "string", description: "Workspace-relative entry-file path. Provide exactly one of entry_file or code. The entry and its static dependencies use the effective view, including unsaved editor changes. Relative imports inside the entry resolve from the entry file's directory." },
-      format: { type: "string", enum: ["auto", "commonjs", "module", "umd", "global"], description: "Script format. Generated code should use commonjs or module to match its syntax. Use auto for an existing workspace file when inference from its extension, nearest package.json, and source syntax is appropriate. Do not use auto to hide mixed module syntax." },
-      resolve_from: { type: "string", description: "For inline code only, the workspace-relative directory from which relative require/import specifiers and workspace node_modules are resolved. Defaults to the workspace root. It does not affect relative node:fs paths or imports inside entry_file." },
-      cwd: { type: "string", description: "Workspace-relative base directory for process.cwd() and relative node:fs paths. Omit it or use '.' for the workspace root. Virtual absolute paths beginning with '/' are also rooted at the workspace." },
-      input: { type: "object", description: "Optional JSON object exposed as the global input value. Use it for structured non-sensitive data, not file contents or secrets." },
-      env: { type: "object", additionalProperties: { type: "string" }, description: "Non-sensitive values injected into process.env. Values are converted to strings. Use credentials for secrets." },
-      args: { type: "array", items: { type: "string" }, description: "Command-line arguments converted to strings and available through process.argv.slice(2)." },
-      dependencies: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, items: { type: "string" }, description: "Pinned npm package-root specifications used only when a bare import cannot be resolved from workspace node_modules, for example jpeg-js@0.4.4 or @scope/package@1.2.3. Source code still imports the ordinary bare name. Do not pass package subpaths, relative paths, or HTTP/HTTPS URLs. The same package cannot have conflicting declared versions, and an installed workspace package remains preferred." },
-      registry_url: { type: "string", description: "Optional trusted npm-compatible Registry root URL for dependencies and inline npm: specifiers. It must be HTTP/HTTPS and contain no credentials, query, or fragment. Omit it to use the user setting, or https://registry.npmjs.org when that setting is empty. Do not switch registries merely to retry an invalid package name or version." },
-      credentials: { type: "array", items: { type: "string" }, description: "Keys of previously loaded credentials to inject into process.env. Pass Keys only, never values. Credentials override same-named env entries; missing Keys become empty strings." },
-      proxy_options: { type: "object", description: "Optional backend request-proxy behavior. Omit unless the user explicitly requests target source headers.", properties: {
-        use_target_origin: { type: "boolean", description: "Ask the backend proxy to send Origin using each target URL's origin. Defaults to false. Set only when the user explicitly requests it; do not enable it automatically as a request-failure workaround." },
-        use_target_referer: { type: "boolean", description: "Ask the backend proxy to send Referer using each target URL's origin. Defaults to false. Set only when the user explicitly requests it; do not enable it automatically as a request-failure workaround." }
+      code: { type: "string", maxLength: AI_JAVASCRIPT_MAX_CODE_CHARS, description: "Inline module or script source. Mutually exclusive with entry_file." },
+      entry_file: { type: "string", description: "Workspace-relative entry module, including unsaved edits. Relative imports resolve from each module." },
+      format: { type: "string", enum: ["auto", "commonjs", "module", "umd", "global"], description: "Use commonjs or module for generated code. auto infers an existing file's format." },
+      resolve_from: { type: "string", description: "Workspace-relative base for inline imports and package lookup. Defaults to the workspace root." },
+      cwd: { type: "string", description: "Workspace-relative base for process.cwd() and node:fs paths. Defaults to the workspace root." },
+      input: { type: "object", description: "Non-sensitive JSON exposed as input." },
+      env: { type: "object", additionalProperties: { type: "string" }, description: "Non-sensitive process.env values. Use credentials for secrets." },
+      args: { type: "array", items: { type: "string" }, description: "Arguments exposed as process.argv.slice(2)." },
+      dependencies: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, items: { type: "string" }, description: "Pinned npm package roots missing from workspace node_modules, e.g. jpeg-js@0.4.4. Put subpaths in the bare import." },
+      registry_url: { type: "string", description: "Trusted HTTP(S) npm registry root without credentials, query or fragment. Defaults to the configured registry or https://registry.npmjs.org." },
+      credentials: { type: "array", items: { type: "string" }, description: "Loaded key names to inject into process.env. They override env; missing keys become empty strings." },
+      proxy_options: { type: "object", description: "Set target source headers only at the user's explicit request, never as a retry workaround.", properties: {
+        use_target_origin: { type: "boolean", description: "Send the target origin as Origin. Defaults to false." },
+        use_target_referer: { type: "boolean", description: "Build Referer from the target origin. Defaults to false." }
       } },
-      input_files: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Every existing non-module workspace file read through node:fs or node:fs/promises must be declared here. A file's presence in the workspace does not place it in the virtual filesystem; reading an undeclared file fails with FILE_NOT_FOUND. JavaScript, JSON, and package files referenced by static import or require are loaded automatically and should not be declared again.", items: { type: "object", properties: {
-        path: { type: "string", description: "Required existing file path relative to the workspace root. Absolute paths, reserved runtime paths, and paths outside the workspace are invalid." },
-        type: { type: "string", enum: ["text", "bytes"], description: "Load mode. Defaults to text; binary files must use bytes." },
-        view: { type: "string", enum: ["effective", "base"], description: "effective includes unsaved changes; base reads only saved disk content. Defaults to effective." }
+      input_files: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Declare each existing data file read via node:fs. Imported modules and JSON load automatically.", items: { type: "object", properties: {
+        path: { type: "string", description: "Existing workspace-relative file path." },
+        type: { type: "string", enum: ["text", "bytes"], description: "Defaults to text; use bytes for binary input." },
+        view: { type: "string", enum: ["effective", "base"], description: "effective (default) includes unsaved edits; base reads saved content." }
       }, required: ["path"] } },
-      output_files: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Exact files to extract after execution. A file is returned only if the script creates or changes its declared path; undeclared temporary files are discarded. Prefer this when output names are known.", items: { type: "object", properties: {
-        path: { type: "string", description: "Required exact output path relative to the workspace root. The path actually written by the script must match it; account for cwd when the script uses a relative filesystem path." },
-        type: { type: "string", enum: ["text", "bytes"], description: "Expected output type. When omitted, it is inferred from MIME information and the extension. Prefer bytes explicitly for binary output." },
-        overwrite: { type: "boolean", description: "Allow replacing an existing saved or unsaved workspace file. Defaults to false; an existing target otherwise fails the entire call." }
+      output_files: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Exact created or modified files to stage on success.", items: { type: "object", properties: {
+        path: { type: "string", description: "Workspace-relative output path, accounting for cwd." },
+        type: { type: "string", enum: ["text", "bytes"], description: "Defaults to type inferred from MIME/extension. Use bytes for binary output." },
+        overwrite: { type: "boolean", description: "Allow replacing a saved or unsaved file. Defaults to false." }
       }, required: ["path"] } },
-      output_directories: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Directories from which dynamically named changed child files should be extracted. Directories themselves, empty directories, and deletions are not extracted. Prefer output_files when names are known, and avoid unnecessarily broad scopes.", items: { type: "object", properties: {
-        path: { type: "string", description: "Required directory path relative to the workspace root. Use '.', not an empty string, for the workspace root." },
-        overwrite: { type: "boolean", description: "Allow replacing existing files within this directory. Defaults to false and never permits a file/directory type conflict." }
+      output_directories: { type: "array", maxItems: AI_JAVASCRIPT_MAX_FILE_COUNT, description: "Stage dynamically named changed files under these directories. Deletions and empty directories are unsupported.", items: { type: "object", properties: {
+        path: { type: "string", description: "Workspace-relative directory. Use '.' for the root." },
+        overwrite: { type: "boolean", description: "Allow replacing existing files. Defaults to false." }
       }, required: ["path"] } },
-      request_timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: AI_JAVASCRIPT_MAX_TIMEOUT_MS, description: `Default timeout for each network request made by the script, including reading the response body with fetch. Defaults to ${AI_JAVASCRIPT_DEFAULT_TIMEOUT_MS} milliseconds and is capped by timeout_ms. For long requests, set both timeouts and use standard fetch options in the script.` },
-      timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: AI_JAVASCRIPT_MAX_TIMEOUT_MS, description: `Script execution timeout in milliseconds. It must be a positive finite number, defaults to ${AI_JAVASCRIPT_DEFAULT_TIMEOUT_MS}, and is capped at ${AI_JAVASCRIPT_MAX_TIMEOUT_MS}. Dependency preparation and individual network requests are also constrained by this value and their own internal limits.` }
+      request_timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: AI_JAVASCRIPT_MAX_TIMEOUT_MS, description: `Timeout per network request including its response body, default ${AI_JAVASCRIPT_DEFAULT_TIMEOUT_MS} ms. For long requests increase both this and timeout_ms.` },
+      timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: AI_JAVASCRIPT_MAX_TIMEOUT_MS, description: `Overall execution timeout in ms, default ${AI_JAVASCRIPT_DEFAULT_TIMEOUT_MS}. Also bounds dependency preparation and per-request timeouts.` }
     }, required: ["reason"] } },
     { type: "function", name: "list_files", requirements: ["workspace"], description: aiToolDescription("List workspace files and directories.", "Use path relative to workspace root. Use an empty path or '.' for the workspace root. By default only the first level is listed; set recursive to true for descendants. Use max_items to keep output concise."), parameters: { type: "object", properties: { path: { type: "string", description: "Optional directory path relative to workspace root. '.' means workspace root." }, max_items: { type: "number", description: "Maximum items to return. Capped internally." }, recursive: { type: "boolean", description: "Whether to recursively list descendants. Defaults to false." } } } },
     { type: "function", name: "refresh_tree", requirements: ["workspace"], description: aiToolDescription("Refresh the workspace file tree from disk.", "Use this before locating files that may have been created, deleted, renamed, downloaded, or externally changed."), parameters: { type: "object", properties: { collapse_all: { type: "boolean", description: "Whether to collapse all directories after refreshing. Defaults to false." } } } },
@@ -7516,34 +7453,34 @@ function getAiAllToolDefinitions() {
       sources: { type: "array", minItems: 1, items: { type: "string", minLength: 1 }, description: "Workspace-relative file paths or absolute HTTP(S) URLs." },
       encoding: { type: "string", description: "Fallback text encoding when neither a byte-order mark nor a charset is present. Defaults to UTF-8. For example, use gb18030 for legacy Chinese text." },
     }, required: ["sources"] } },
-    { type: "function", name: "read_file", requirements: ["workspace"], description: aiToolDescription("Read a workspace text file.", "Dirty in-memory content is returned when present. Use offset and limit for partial line-based reads. This tool only reads text-like files; binary or unsupported files will fail.", "Use max_chars to keep large files concise; default is intentionally limited."), parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "number", description: "Optional 1-based starting line number. Defaults to 1." }, limit: { type: "number", description: "Optional maximum number of lines to return." }, max_chars: { type: "number", description: aiToolOutputLimitDescription() } }, required: ["path"] } },
-    { type: "function", name: "read_files", requirements: ["workspace"], description: aiToolDescription("Read multiple workspace text files in one call.", "Prefer this over repeated read_file calls when several files are known. Dirty in-memory content is returned when present. Offset and limit apply to each file.", "Use max_chars_per_file to keep large files concise; default is intentionally limited."), parameters: { type: "object", properties: { paths: { type: "array", items: { type: "string" } }, offset: { type: "number", description: "Optional 1-based starting line number applied to each file. Defaults to 1." }, limit: { type: "number", description: "Optional maximum number of lines to return per file." }, max_chars_per_file: { type: "number", description: aiToolOutputLimitDescription() } }, required: ["paths"] } },
+    { type: "function", name: "read_file", requirements: ["workspace"], description: "Read workspace text including unsaved edits. end_line is the last line returned. Pass next_cursor to continue the same range, even mid-line. A null cursor ends the range.", parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1, description: "First line (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines in the range." }, cursor: { type: "string", description: "This file's next_cursor. Omit offset and limit when continuing." }, max_chars: fileReadCharLimit }, required: ["path"] } },
+    { type: "function", name: "read_files", requirements: ["workspace"], description: "Read 1–20 workspace text files including unsaved edits. Each result has its actual line range and next_cursor. Resume with cursors or read_file.", parameters: { type: "object", properties: { paths: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_READ_FILES, items: { type: "string" } }, offset: { type: "integer", minimum: 1, description: "First line per file (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines per file." }, cursors: { type: "object", additionalProperties: { type: "string" }, description: "Map requested paths to their next_cursor. Omit offset and limit when continuing." }, max_chars_per_file: fileReadCharLimit }, required: ["paths"] } },
     { type: "function", name: "read_image", requirements: ["workspace"], description: aiToolDescription("Read an image file and attach it to the next model turn for visual analysis.", "Use this for screenshots, diagrams, mockups, and other workspace image files. Do not use it for non-image files or oversized images."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
-    { type: "function", name: "preview_get_state", description: "Get compact internal preview state, including path, revision, bridge connection, page loading and sharing status, without HTML. Waits for the current bridge when a preview exists; otherwise reports disconnected. No screen sharing is required.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Open a previewable workspace file in the visible internal iframe using current unsaved content and wait only for the new document's bridge connection, not window.load. Does not activate an editor tab, open external windows or create hidden sessions. No screen sharing is required.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
-    { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Recollect current workspace files and refresh the attached internal preview, including unsaved changes. Resets temporary DOM/script changes. No screen sharing is required.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "preview_set_viewport", requirements: ["preview"], description: "Set the layout viewport of the same visible internal preview without reloading it or stopping sharing. Supply width and height in CSS pixels, or reset=true to follow the container. Large viewports are scaled down to fit the user's panel; screenshots show those displayed pixels, not full-resolution offscreen content. Returns viewport, display size and scale. Does not emulate device hardware, user agent or touch input.", parameters: { type: "object", properties: {
+    { type: "function", name: "preview_get_state", description: "Read the visible internal preview's path, revision, bridge, page_state and sharing status. An attached bridge can precede DOMContentLoaded or window.load; application resources can still be loading after window.load.", parameters: { type: "object", properties: {} } },
+    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Open a workspace file with its unsaved edits in the visible internal preview. Returns when the document bridge connects. Use preview_get_state for loading progress.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
+    { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Reload the visible preview from current workspace content, including unsaved edits. Temporary DOM and script changes reset.", parameters: { type: "object", properties: {} } },
+    { type: "function", name: "preview_set_viewport", requirements: ["preview"], description: "Set the visible preview's layout size without reloading, or use reset to follow its container. Returns CSS viewport, displayed size and scale. Screenshots capture the scaled panel. Device hardware, input and user agent stay as configured.", parameters: { type: "object", properties: {
       width: { type: "integer", minimum: 1, maximum: PREVIEW_VIEWPORT_MAX_SIZE, description: "Layout width in CSS pixels; required unless reset=true." },
       height: { type: "integer", minimum: 1, maximum: PREVIEW_VIEWPORT_MAX_SIZE, description: "Layout height in CSS pixels; required unless reset=true." },
       reset: { type: "boolean", description: "Restore container-following layout instead of a fixed viewport." }
     } } },
-    { type: "function", name: "preview_inspect", requirements: ["preview"], description: "Inspect currently available DOM elements in the existing internal iframe without refreshing it. No screen sharing is required. Waits for the current document's bridge, not resource loading; elements may not exist yet. Never targets external windows or hidden sessions.", parameters: { type: "object", properties: {
+    { type: "function", name: "preview_inspect", requirements: ["preview"], description: "Inspect DOM elements currently present in the internal preview. A query can miss elements still loading; check page_state or the element's readiness.", parameters: { type: "object", properties: {
       selector: { type: "string", description: "Optional CSS selector; defaults to body and its descendants." },
       limit: { type: "integer", minimum: 1, maximum: 100, description: "Maximum elements, from 1 to 100; defaults to 100." },
       include_styles: { type: "boolean", description: "Include selected computed styles; defaults to false." },
       timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: 30000, description: "Request timeout in milliseconds; defaults to 5000, minimum effective timeout 100." }
     } } },
-    { type: "function", name: "preview_evaluate", requirements: ["preview"], description: "Execute an async JavaScript function body in the existing internal preview iframe, with JSON-compatible args available as args. Use return to provide a result. No screen sharing is required. DOM/script changes are temporary and never persist workspace edits. Timeout/cancellation stops waiting, not synchronous JavaScript execution. Do not use scripts or alternate capture methods to bypass screenshot sharing requirements.", parameters: { type: "object", properties: {
+    { type: "function", name: "preview_evaluate", requirements: ["preview"], description: "Run an async function body in the current internal preview. Read args and return a JSON-compatible result. DOM changes are temporary. Timeout or cancellation ends the wait only. Never use scripts to bypass screenshot sharing.", parameters: { type: "object", properties: {
       code: { type: "string", maxLength: 50000, description: "Required async function body, not a complete module." },
       args: { description: "Optional JSON-compatible value exposed as args." },
       timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: 30000, description: "Request timeout in milliseconds; defaults to 5000, minimum effective timeout 100." }
     }, required: ["code"] } },
-    { type: "function", name: "preview_get_errors", requirements: ["preview"], description: "Read buffered runtime/resource errors, unhandled rejections and console warnings/errors from the current internal preview revision without refreshing. No screen sharing is required.", parameters: { type: "object", properties: {
+    { type: "function", name: "preview_get_errors", requirements: ["preview"], description: "Read buffered runtime and resource errors, unhandled rejections, and console warnings/errors for the current preview revision.", parameters: { type: "object", properties: {
       limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries; defaults to 100." },
       since: { type: "number", minimum: 0, description: "Optional inclusive Unix timestamp in milliseconds." }
     } } },
-    { type: "function", name: "preview_screenshot", requirements: ["workspace", "preview", "preview_capture"], description: "Capture the visible internal preview viewport as PNG and attach it to the next model turn. Full-page screenshots are unsupported. Sharing must already be enabled by the user in the preview toolbar; otherwise this tool fails. Never retry alternate capture methods or execute scripts to bypass sharing. Omit path or leave it empty to attach only. With a nonempty path, stage a new PNG as an unsaved workspace change AND attach it. Nothing is written to disk until the user saves; the user can revert the temporary file. Existing saved or unsaved files fail; no overwrite is supported. A staging failure attaches no image.", parameters: { type: "object", properties: {
-      path: { type: "string", description: "Optional new workspace-relative .png path for an unsaved image. Omitted, empty or whitespace-only means attach only without creating a file. No absolute paths, URLs or parent traversal. Files and parent directories reach disk only when the user saves." },
+    { type: "function", name: "preview_screenshot", requirements: ["workspace", "preview", "preview_capture"], description: "Attach a PNG of the visible preview viewport to the next model turn. Requires sharing enabled by the user; never bypass it via another capture method. With path, stage a new unsaved PNG before attaching. Existing paths fail; a staging failure attaches no image.", parameters: { type: "object", properties: {
+      path: { type: "string", description: "New workspace-relative .png path. Omit or leave blank to attach only. The user saves staged files to disk." },
       timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: 30000, description: "Capture timeout in milliseconds; defaults to 5000, minimum effective timeout 100." }
     } } },
     { type: "function", name: "generate_or_edit_image", requirements: ["workspace"], description: aiToolDescription(
@@ -7564,82 +7501,80 @@ function getAiAllToolDefinitions() {
       frame_duration_ms: { type: "integer", minimum: 20, maximum: 2000, description: "Milliseconds per frame. Non-null values are only valid for GIF; for PNG, JPEG, or WebP, omit or pass null. When unspecified for GIF, use the provider default (GPT Image 2.6: 200 ms, rounded to 10 ms)." },
       overwrite: { type: "boolean", description: "Allow targeting an existing output file other than input_path. The disk file remains unchanged until manual save." }
     }, required: ["prompt", "output_path"] } },
-    { type: "function", name: "search_text", requirements: ["workspace"], description: aiToolDescription("Search exact text across workspace files.", "This is a simple substring search, not a regex search. Use path to limit the search scope and max_results to keep output concise."), parameters: { type: "object", properties: { query: { type: "string" }, path: { type: "string" }, max_results: { type: "number" } }, required: ["query"] } },
+    { type: "function", name: "search_text", requirements: ["workspace"], description: "Search visible workspace text files for a case-sensitive, single-line substring. Check complete and incomplete_reasons for coverage. Narrow path if needed.", parameters: { type: "object", properties: { query: { type: "string", minLength: 1 }, path: { type: "string", description: "Workspace file or directory. Defaults to root." }, max_results: { type: "integer", minimum: 1, maximum: 100, default: 30 } }, required: ["query"] } },
     { type: "function", name: "get_current_file", requirements: ["workspace"], description: aiToolDescription("Get the current editor file, cursor position, and selected text.", "Use this for editor context only; do not assume the current file is the user's intended target when recent chat or AI-touched files indicate another file."), parameters: { type: "object", properties: {} } },
     { type: "function", name: "replace_in_file", requirements: ["workspace"], description: aiToolDescription("Replace the first exact text occurrence in a workspace file in memory.", "Use this for minimal local edits with exact old_text and new_text, similar to patch hunks. Do not pass whole-file old_text/new_text unless the file is tiny and no smaller stable edit is possible.", "This edits only the in-memory editor model. Changes are not saved to disk until the user saves. Do not claim the file changed unless this tool reports success."), parameters: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } },
-    { type: "function", name: "replace_in_files", requirements: ["workspace"], description: aiToolDescription("Apply multiple exact local replacements in one call.", "Prefer this over repeated replace_in_file calls when several edits are known. Use it after batch-reading files and planning several patch hunks. Individual edit failures do not abort the whole batch; inspect per-edit results.", "This edits only in-memory editor models. Changes are not saved to disk until the user saves. Only report files as changed when their individual edit result succeeded."), parameters: { type: "object", properties: { edits: { type: "array", items: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } } }, required: ["edits"] } },
+    { type: "function", name: "replace_in_files", requirements: ["workspace"], description: "Replace the first exact match for each of 1–50 edits in order. Oversized batches fail before editing. Retry only failed edits. Changes stay in editor memory until saved.", parameters: { type: "object", properties: { edits: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_EDITS, items: { type: "object", properties: { path: { type: "string" }, old_text: { type: "string" }, new_text: { type: "string" } }, required: ["path", "old_text", "new_text"] } } }, required: ["edits"] } },
     { type: "function", name: "write_file", requirements: ["workspace"], description: aiToolDescription("Create or replace a whole workspace file in memory.", "Use only for new files, tiny files, generated files, or when exact local replacement is not stable.", "This edits only the in-memory editor model. New files are not written to disk until the user saves. Do not claim the file changed unless this tool reports success."), parameters: { type: "object", properties: { path: { type: "string" }, content: { type: "string" } }, required: ["path", "content"] } },
     { type: "function", name: "delete_file", requirements: ["workspace"], description: aiToolDescription("Mark a workspace file for deletion in memory.", "Existing disk files are deleted only when the user saves the deletion. Unsaved new files are removed immediately from memory.", "Be careful resolving ambiguous references before deleting. Do not claim the file was deleted unless this tool reports success."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
     { type: "function", name: "open_file", requirements: ["workspace"], description: aiToolDescription("Open a workspace file in the editor.", "Use this when the user wants a file displayed or when visual editor context is useful."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
     { type: "function", name: "show_diff", requirements: ["workspace"], description: aiToolDescription("Show the diff for an in-memory changed file.", "Use this for files changed, created, or marked for deletion in the editor session."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
-    { type: "function", name: "ask_user", requirements: [], description: aiToolDescription("Ask the user a question and wait for their answer.", "Use this when the task needs a decision, preference, clarification, or confirmation that cannot be safely inferred. Provide concise suggested options when useful; the user can select one or enter a custom answer."), parameters: { type: "object", properties: {
+    { type: "function", name: "ask_user", requirements: [], description: "Ask for a decision, preference or missing information that requires the user. Omit options for a free-text question.", parameters: { type: "object", properties: {
       question: { type: "string", description: "The question shown to the user." },
-      options: { type: "array", minItems: 1, maxItems: 5, items: { type: "object", properties: { label: { type: "string", description: "Short option text." }, description: { type: "string", description: "Optional explanation of this option." } }, required: ["label"] }, description: "Suggested options. The user can always enter a custom answer instead." }
-    }, required: ["question", "options"] } },
+      options: { type: "array", maxItems: 5, items: { type: "object", properties: { label: { type: "string", description: "Short option text." }, description: { type: "string", description: "Explanation if useful." } }, required: ["label"] }, description: "Up to five choices. A custom answer is always available." }
+    }, required: ["question"] } },
     { type: "function", name: "request_proxy", requirements: ["backend"], description: aiToolDescription(
-      "Fetch an external HTTP/HTTPS URL through the configured backend request proxy to avoid browser CORS limits.",
-      "Declare credential Keys through credentials, then use ${KEY}, ${KEY|urlencode}, ${KEY|json}, or ${KEY|base64} in the URL, header values, or body. Missing Keys are empty strings. Use $${KEY} for a literal placeholder.",
-      "Only http and https URLs are supported. GET and HEAD requests cannot include a body. Prefer compact API formats when available. If a successful response contains enough information, answer from it instead of making follow-up requests.",
-      "proxy_options controls backend proxy behavior. Its use_target_origin and use_target_referer fields synthesize source headers from the target URL. Do not set either source-header option unless the user explicitly requests it; never enable them automatically to retry a failed, CORS-blocked, or XSRF-rejected request.",
-      "Use filter_script to reduce large response bodies at the source of the tool result: it runs after the request in an isolated Worker and the tool body becomes the script return value."
+      "Make an HTTP(S) request through the backend proxy. Check http_ok/status and whether the returned body was truncated.",
+      "Declare credential key names before using ${KEY}, ${KEY|urlencode}, ${KEY|json} or ${KEY|base64} in the URL, header values or body. Missing keys expand to empty strings; $${KEY} escapes a placeholder."
     ), parameters: { type: "object", properties: {
-      url: { type: "string", description: "Absolute target URL, including query string if needed. Supports declared credential placeholders." },
-      method: { type: "string", description: "HTTP method. Defaults to GET." },
-      headers: { type: "object", additionalProperties: { type: "string" }, description: "Optional request headers. Header values support declared credential placeholders." },
-      body: { type: "string", description: "Optional request body supporting declared credential placeholders. Not allowed for GET or HEAD." },
-      credentials: { type: "array", items: { type: "string" }, description: "Credential Keys available to URL, header value, and body placeholders." },
-      proxy_options: { type: "object", description: "Optional backend request-proxy behavior.", properties: {
-        follow_redirect: { type: "boolean", description: "Whether the backend proxy should follow redirects. Defaults to true." },
-        enable_cors: { type: "boolean", description: "Whether the proxy response should include permissive CORS headers. Defaults to true." },
-        use_target_origin: { type: "boolean", description: "Send Origin using the target URL's origin. Defaults to false. Set only when the user explicitly requests it." },
-        use_target_referer: { type: "boolean", description: "Send Referer using the target URL's origin. Defaults to false. Set only when the user explicitly requests it." }
+      url: { type: "string", description: "Absolute HTTP(S) URL." },
+      method: { type: "string", description: "HTTP method, default GET." },
+      headers: { type: "object", additionalProperties: { type: "string" }, description: "Request headers." },
+      body: { type: "string", description: "Request body. Omit for GET and HEAD." },
+      credentials: { type: "array", items: { type: "string" }, description: "Loaded key names available for substitution." },
+      proxy_options: { type: "object", description: "Set target source headers only at the user's explicit request, never as a retry workaround.", properties: {
+        follow_redirect: { type: "boolean", description: "Follow redirects. Defaults to true." },
+        enable_cors: { type: "boolean", description: "Include permissive CORS headers on the proxy response. Defaults to true." },
+        use_target_origin: { type: "boolean", description: "Send the target origin as Origin. Defaults to false." },
+        use_target_referer: { type: "boolean", description: "Build Referer from the target origin. Defaults to false." }
       } },
-      include_headers: { type: "boolean", description: "Whether to include response headers in the tool result. Defaults to false." },
-      filter_script: { type: "string", description: "Optional JavaScript async function body used to filter only the response body before returning it. input is the response body string." },
+      include_headers: { type: "boolean", description: "Return response headers. Defaults to false." },
+      filter_script: { type: "string", description: "Async function body in an isolated Worker. input is the response body string; return the part to include." },
       max_chars: { type: "number", description: aiToolOutputLimitDescription() }
     }, required: ["url"] } },
-    { type: "function", name: "get_executor_info", requirements: ["executor"], description: "Get the user-selected executor environment (on this computer, a LAN host or a remote host), default directory, shell, user-configured main-command whitelist and auto_approve state. When auto_approve is true, the user has enabled execution without command approval for this connection. When auto_review is true, every command is independently reviewed against user authorization, the exact command and its execution target before execution. This is independent of the application backend. Browser workspace files and executor disk files are not automatically the same; unsaved editor changes are not on disk.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "execute_executor_command", requirements: ["executor"], description: "Execute a non-interactive shell command on the user-selected executor host. This may be a different computer from the browser; check get_executor_info for its endpoint and directory. Provide an explicit cwd when relevant. Each task has a fresh shell; cd and environment changes do not persist across calls. Provide commands listing every main command in chains, pipes and substitutions, and high_risk based on your risk assessment. When auto_review is true, every command goes through independent AI review, including whitelisted commands. The reviewer receives user authorization and the proposed action without tool history. If it cannot approve, the application asks the user for confirmation. Otherwise, unless the user enabled auto_approve, commands outside the user whitelist and all high-risk commands require approval. With auto_approve enabled, commands run directly regardless of whitelist, risk or unsaved files; do not request separate command approval. Only the user can change this setting in the connection dialog. Commands run with the executor user permissions, like an SSH shell. Never bypass rejected approval through other tools or alternate commands. The command reads disk files, not unsaved editor changes or OPFS. Wait up to wait_seconds (10 by default) and return up to max_chars Unicode characters plus the exit code when finished; short tasks need no separate read call. For tasks still running or with has_more output, use read_executor_task with the returned task_id and cursor. decoding_loss means invalid UTF-8 bytes were replaced; affected text is not reliable original output. truncated/output_lost indicate buffer loss, not command failure. The wait window never terminates a command. If delivery is uncertain, inspect the existing task; never automatically re-run the command. Choose lifecycle task (default) or session explicitly for the required process lifetime. exit_code always describes the root command: running with exit_code 0 is valid while owned descendants remain. Terminal state requires owned business processes to end and output decoding to drain. has_more only describes buffered output; EOF does not prove process completion. Session tasks survive AI interruption. Keep business processes in the executor process group and under the same user identity; do not use setsid, su or daemonization that leaves this scope. Use list_executor_tasks to recover task ids retained on the current connection.", parameters: { type: "object", properties: {
+    { type: "function", name: "get_executor_info", requirements: ["executor"], description: "Read the connected executor's endpoint, platform, shells, default directory, whitelist, auto_approve and auto_review. Its host filesystem is separate from the editor workspace and OPFS.", parameters: { type: "object", properties: {} } },
+    { type: "function", name: "execute_executor_command", requirements: ["executor"], description: aiToolDescription(
+      "Run a non-interactive command with the connected executor user's permissions. Each call starts a fresh shell on that host's disk. Use cwd for the intended directory. Keep descendants in its process group and user identity. With both automatic approval modes off, unsaved workspace files also require confirmation.",
+      commandApprovalDescription,
+      "Use status for task completion and exit_code for the root command. ok describes the tool request. The root may have exited while the task is running. For a running task or buffered output (has_more), continue with the returned task_id and cursor. If delivery is uncertain, inspect the existing task before resending."
+    ), parameters: { type: "object", properties: {
       max_chars: { type: "integer", minimum: 1, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, description: aiToolOutputLimitDescription() + " Counts complete Unicode characters." },
-      commands: { type: "array", items: { type: "string" }, description: "Required list of every main command in command, including chains, pipes and substitutions, without arguments." },
-      high_risk: { type: "boolean", description: "Required AI-assessed risk flag; high-risk commands require approval unless the user enabled auto-approval for this connection." },
-      wait_seconds: { type: "integer", minimum: 0, description: "Seconds to wait for completion, default 10. Return as soon as the command finishes and its output is collected. Use 0 to submit without waiting. This only controls when the tool returns; commands keep running after the wait window." },
-      shell: { type: "string", enum: ["sh", "powershell", "cmd"], description: "Use a shell listed by get_executor_info; defaults to the user-selected shell. Windows supports PowerShell and CMD." },
+      commands: { type: "array", items: { type: "string" }, description: "Every main command in chains, pipes and substitutions, without arguments." },
+      high_risk: { type: "boolean", description: "Your assessment of whether the command is high risk." },
+      wait_seconds: { type: "integer", minimum: 0, description: "Seconds to await the result (default 10). Use 0 to submit immediately. Expiry only ends the wait." },
+      shell: { type: "string", enum: ["sh", "powershell", "cmd"], description: "A shell from get_executor_info. Defaults to the user-selected shell." },
       lifecycle: { type: "string", enum: ["task", "session"], default: "task", description: "task: clean owned descendants when the root command exits; AI interruption requests cancellation. session: keep owned descendants after the root exits, and AI interruption only stops waiting. Explicit cancellation, disconnect and executor shutdown clean both modes." },
       command: { type: "string" }, cwd: { type: "string", description: "Absolute or default-directory-relative local filesystem path. Defaults to the executor's startup directory." },
       reason: { type: "string", description: reasonDescription }
     }, required: ["command", "commands", "high_risk", "reason"] } },
-    { type: "function", name: "read_executor_task", requirements: ["executor"], description: "Read status and incremental output for an executor task belonging to this AI session. Supply the opaque cursor from the previous result to avoid repeating output. Terminal statuses are completed, failed and cancelled. There is no execution timeout; request cancellation when needed. If output_lost is true, older output has rolled out of the buffer. decoding_loss means some bytes could not be decoded as UTF-8; do not treat affected text as reliable original output. Drain has_more even after completion. Do not busy-poll tasks when no next step depends on the result.", parameters: { type: "object", properties: { task_id: { type: "string" }, cursor: { type: "integer", minimum: 0 }, max_chars: { type: "integer", minimum: 1, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, description: aiToolOutputLimitDescription() + " Counts complete Unicode characters." } }, required: ["task_id"] } },
+    { type: "function", name: "read_executor_task", requirements: ["executor"], description: "Read incremental output for this AI session on the original executor. Pass the previous cursor (0 to start). When completion is needed, follow status to completed, failed or cancelled and drain has_more. An empty buffer can belong to a running task. truncated/output_lost indicate missing output; decoding_loss indicates invalid UTF-8. Waiting does not terminate the task.", parameters: { type: "object", properties: { task_id: { type: "string" }, cursor: { type: "integer", minimum: 0 }, max_chars: { type: "integer", minimum: 1, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, description: aiToolOutputLimitDescription() + " Counts complete Unicode characters." } }, required: ["task_id"] } },
     { type: "function", name: "cancel_executor_task", requirements: ["executor"], description: "Request cancellation of an executor task belonging to this AI session. Cancellation is not complete until the returned or subsequently read status confirms it.", parameters: { type: "object", properties: { task_id: { type: "string" } }, required: ["task_id"] } },
     { type: "function", name: "list_executor_tasks", requirements: ["executor"], description: "List retained tasks for this AI session on the current executor connection, including terminal tasks. Returns last-observed metadata and task ids, without output or output cursors. Use read_executor_task for a current snapshot; use cursor 0 if no actual previous tool-result cursor is available.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "get_ssh_connections", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Get SSH settings exposed to AI.", "Returns id, name, host, port, active state, command whitelist and per-connection auto_approve and auto_review states. Secrets are never returned. Use this before opening or choosing an SSH connection when the target is ambiguous."), parameters: { type: "object", properties: {} } },
     { type: "function", name: "open_ssh_connection", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Open an exposed SSH connection by id, name, or host.", "The backend SSH WebSocket performs the actual SSH connection. Reuse active connections when possible instead of reconnecting.", "Open a connection only for a task that explicitly targets or inherently depends on that remote host."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." } }, required: ["connection"] } },
     { type: "function", name: "activate_ssh_terminal", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Switch the visible editor tab to an already active exposed SSH terminal.", "This does not execute any SSH command. It requires the connection to already be active."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." } }, required: ["connection"] } },
     { type: "function", name: "close_ssh_connection", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Close an active exposed SSH connection by id, name, or host.", "Use only when the user asks to disconnect or when cleanup is clearly part of the requested task."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." } }, required: ["connection"] } },
-    { type: "function", name: "read_ssh_output", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Read recent output from an active exposed SSH connection.", "This reads the SSH terminal transcript. Commands run through execute_ssh_command and commands manually typed by the user can both appear here, along with their outputs, prompts, and terminal control artifacts.", "Use this to inspect terminal context when needed. When the distinction matters, separate AI-run commands and results from user-run commands and results before drawing conclusions. Output may be truncated and may include ANSI terminal artifacts."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, max_chars: { type: "number", description: aiToolOutputLimitDescription() } }, required: ["connection"] } },
+    { type: "function", name: "read_ssh_output", requirements: ["backend", "ssh_exposed"], description: "Read the recent terminal transcript of an active exposed SSH connection, including user and AI commands, prompts and output. The tail may be clipped or contain terminal artifacts. Verify completion using output attributable to the intended command.", parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, max_chars: { type: "number", description: aiToolOutputLimitDescription() } }, required: ["connection"] } },
     { type: "function", name: "execute_ssh_command", requirements: ["backend", "ssh_exposed"], description: aiToolDescription(
-      "Execute a command on an active exposed SSH connection.",
-      "Use this only for work that must occur on the selected remote host.",
-      "When auto_review is true, every command is independently reviewed using user authorization, the exact command and its execution target, including whitelisted commands. Tool history is not sent to the reviewer. Requests it cannot approve are shown for user confirmation. Do not bypass rejected approval. Otherwise, unless the user enabled auto_approve for this SSH connection, commands outside its whitelist and high-risk commands require approval. When auto_approve is true, run commands directly regardless of whitelist or risk and do not request separate command approval. Only the user can change this setting in the SSH connection dialog.",
-      "Choose concise commands or flags that produce short output when possible.",
-      "Provide a commands array containing every main command used by the shell command and set high_risk based on your own risk assessment.",
-      "If an SSH command approval is rejected, do not try alternate SSH commands for the same purpose unless the user explicitly asks you to continue or grants permission."
+      "Send a shell command to an active exposed SSH connection for work on that host.",
+      commandApprovalDescription,
+      "A sent command returns execution_state=unknown and remote_may_be_running=true. wait_seconds samples the shared terminal; the remote exit status is unconfirmed. When completion matters, use read_ssh_output to check a command-specific completion marker or verify the requested outcome. If delivery is uncertain, check before resending."
     ), parameters: { type: "object", properties: {
       connection: { type: "string", description: "SSH setting id, name, or host." },
       command: { type: "string" },
-      commands: { type: "array", items: { type: "string" }, description: "Required list of main commands used by command, excluding arguments. Include every command in chains, pipes, and substitutions." },
-      high_risk: { type: "boolean", description: "Required AI-assessed risk flag." },
+      commands: { type: "array", items: { type: "string" }, description: "Every main command in chains, pipes and substitutions, without arguments." },
+      high_risk: { type: "boolean", description: "Your assessment of whether the command is high risk." },
       reason: { type: "string", description: reasonDescription },
-      wait_seconds: { type: "integer", minimum: 1, description: `How many whole seconds to wait for command output before returning. Defaults to ${SSH_COMMAND_DEFAULT_WAIT_SECONDS}. This does not terminate the remote command; use read_ssh_output to inspect later output.` }
+      wait_seconds: { type: "integer", minimum: 1, description: `Seconds to sample terminal output, default ${SSH_COMMAND_DEFAULT_WAIT_SECONDS}.` }
     }, required: ["connection", "command", "commands", "high_risk", "reason"] } },
-    { type: "function", name: "sftp_upload_file", requirements: ["backend", "ssh_exposed", "workspace"], description: aiToolDescription("Submit one SFTP upload task and return its task_id.", "local_path is a workspace-relative source file path only; remote_path is the destination file path on the SSH server. Missing remote parent directories are created automatically.", "Do not pass absolute local paths, URLs, or SSH server paths as local_path. Upload returns after task submission; only briefly wait or poll completion for likely-small files such as text files or roughly under 1MB. For larger or unknown-size files, report that the task was submitted unless the user explicitly asks to wait or a next step truly depends on completion."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, local_path: { type: "string", description: "Workspace-relative source file path only, for example 'dist/app.zip' or 'src/main.js'." }, remote_path: { type: "string", description: "Destination file path on the SSH server. Missing parent directories are created automatically." }, use_unsaved: { type: "boolean", description: "Upload unsaved dirty editor content when available. Defaults to true." } }, required: ["connection", "local_path", "remote_path"] } },
-    { type: "function", name: "sftp_download_file", requirements: ["backend", "ssh_exposed", "workspace"], description: aiToolDescription("Submit one SFTP download task and return its task_id.", "remote_path is the source file path on the SSH server; local_path is a workspace-relative destination path. Parent directories are created automatically.", "Do not pass absolute local paths, URLs, or SSH server paths as local_path. Download returns after task submission; only briefly wait or poll completion for likely-small files such as text files or roughly under 1MB. For larger or unknown-size files, report that the task was submitted unless the user explicitly asks to wait or a next step truly depends on completion."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, remote_path: { type: "string", description: "Source file path on the SSH server." }, local_path: { type: "string", description: "Workspace-relative destination file path only, for example 'downloads/app.zip'." } }, required: ["connection", "remote_path", "local_path"] } },
-    { type: "function", name: "sftp_list_tasks", requirements: ["backend", "ssh_exposed", "workspace"], description: aiToolDescription("List SFTP upload/download tasks submitted from the current page.", "Returns task progress and status. Prefer calling without status first when locating a task, because a task may already be in a different state than expected and a status filter could hide it.", "Do not repeatedly call this just to wait for large or unknown-size transfers; use it when checking is explicitly needed."), parameters: { type: "object", properties: { status: { type: "string", description: "Optional status filter: running, completed, failed, or cancelled. Omit when unsure so tasks in other states are still returned." } } } },
+    { type: "function", name: "sftp_upload_file", requirements: ["backend", "ssh_exposed", "workspace"], description: "Upload one workspace file to the exposed SSH server, creating missing remote parent directories. Submission returns task_id. When the user needs a completed transfer or a later step depends on it, follow that ID with sftp_list_tasks until terminal. Poll less often for large transfers.", parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, local_path: { type: "string", description: "Workspace-relative source file path." }, remote_path: { type: "string", description: "Destination file path on the SSH server." }, use_unsaved: { type: "boolean", description: "Upload unsaved dirty editor content when available. Defaults to true." } }, required: ["connection", "local_path", "remote_path"] } },
+    { type: "function", name: "sftp_download_file", requirements: ["backend", "ssh_exposed", "workspace"], description: "Download one file from the exposed SSH server into the workspace, creating missing parent directories. Submission returns task_id. When the user needs a completed transfer or a later step depends on it, follow that ID with sftp_list_tasks until terminal. Poll less often for large transfers.", parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." }, remote_path: { type: "string", description: "Source file path on the SSH server." }, local_path: { type: "string", description: "Workspace-relative destination file path." } }, required: ["connection", "remote_path", "local_path"] } },
+    { type: "function", name: "sftp_list_tasks", requirements: ["backend", "ssh_exposed", "workspace"], description: "Read status and progress for SFTP tasks submitted from this page. Use task_id to follow a transfer through completion, failure or cancellation.", parameters: { type: "object", properties: { task_id: { type: "string", description: "Exact transfer ID. Omit for all tasks." }, status: { type: "string", description: "Filter by running, completed, failed or cancelled. Omit to see any state." } } } },
     { type: "function", name: "sftp_cancel_task", requirements: ["backend", "ssh_exposed", "workspace"], description: aiToolDescription("Cancel a running SFTP task.", "Use task_id returned by sftp_upload_file, sftp_download_file, or sftp_list_tasks. Completed, failed, or already-cancelled tasks cannot be cancelled."), parameters: { type: "object", properties: { task_id: { type: "string", description: "Task id returned by sftp_upload_file, sftp_download_file, or sftp_list_tasks." } }, required: ["task_id"] } },
   ];
 }
 
-function aiToolGetToolAvailability({ names } = {}) {
+function aiToolGetToolAvailability({ names, include_reference: includeReference = false } = {}) {
   const definitions = new Map(getAiAllToolDefinitions().map((tool) => [tool.name, tool]));
   const requestedNames = uniqueStrings(Array.isArray(names) ? names.map((name) => String(name || "").trim()).filter(Boolean) : []);
   const selected = requestedNames.length ? requestedNames : Array.from(definitions.keys());
@@ -7653,6 +7588,18 @@ function aiToolGetToolAvailability({ names } = {}) {
       available: availability.available,
       unavailable_reason: availability.reason || "",
       ...(tool.name === "run_javascript" ? { capabilities: { files: isWorkspaceLoaded(), direct_network: true, proxy_network: isBackendEnabled() } } : {}),
+      ...(tool.name === "run_javascript" && includeReference ? { reference: {
+        guide: aiJavaScriptReference,
+        limits: {
+          preparation_requests: AI_JAVASCRIPT_MAX_PREPARE_REQUEST_COUNT,
+          execution_requests: AI_JAVASCRIPT_MAX_REQUEST_COUNT,
+          read_bytes: normalizeMemoryLimit(settings.maxMemoryReadBytes, DEFAULT_MAX_MEMORY_READ_BYTES),
+          write_bytes: normalizeMemoryLimit(settings.maxMemoryWriteBytes, DEFAULT_MAX_MEMORY_WRITE_BYTES),
+          log_entries: AI_JAVASCRIPT_MAX_LOGS,
+          result_collection_entries: AI_JAVASCRIPT_MAX_RESULT_COLLECTION_ITEMS,
+          result_depth: AI_JAVASCRIPT_MAX_RESULT_DEPTH,
+        },
+      } } : {}),
       requirements: (tool.requirements || []).map((requirement) => {
         const status = getAiRequirementStatus(requirement);
         return { name: requirement, available: status.met, reason: status.met ? "" : status.reason };
@@ -7719,9 +7666,7 @@ function getAiToolAvailability(name) {
 
 function formatAiToolDescriptionWithCondition(tool = {}) {
   const condition = getAiToolConditionDescription(tool);
-  const description = tool.name?.startsWith("preview_")
-    ? `${tool.description || ""} Preview operations wait for the current bridge, not DOMContentLoaded or window.load. Use preview_get_state to read page_state and distinguish loading, interactive and complete pages. A blank or incomplete screenshot may be from a loading page; load_event_fired does not guarantee application models or textures are ready. Screenshot still requires authorized sharing and a valid visible viewport.`
-    : tool.description || "";
+  const description = tool.description || "";
   return condition ? `${description} Condition: ${condition}` : description;
 }
 
@@ -8397,14 +8342,17 @@ function isImageEntry(entry) {
   return FileUtils.isImageFile({ name: entry?.name, type: entry?.mimeType || entry?.type || "" });
 }
 
-function isReadableTextEntry(entry) {
+function isTextEntry(entry) {
   if (!entry || entry.kind === "directory" || isImageEntry(entry)) return false;
-  const readable = FileUtils.isTextFile({ name: entry.name, type: entry.mimeType || entry.type || "" });
-  return readable && (!Number.isFinite(entry.size) || entry.size <= fileSession.value.fileSystem.policy.maxMemoryReadBytes);
+  return FileUtils.isTextFile({ name: entry.name, type: entry.mimeType || entry.type || "" });
+}
+
+function isReadableTextEntry(entry) {
+  return isTextEntry(entry) && (!Number.isFinite(entry.size) || entry.size <= fileSession.value.fileSystem.policy.maxMemoryReadBytes);
 }
 
 function assertReadableTextEntry(entry) {
-  if (!entry || entry.kind === "directory" || isImageEntry(entry) || !FileUtils.isTextFile({ name: entry.name, type: entry.mimeType || entry.type || "" })) {
+  if (!isTextEntry(entry)) {
     throw new Error(`File is not readable text: ${entry?.path || entry?.name || ""}`);
   }
   fileSession.value.fileSystem.policy.assertMemoryRead(entry.path || entry.name, entry.size);
@@ -8452,17 +8400,15 @@ function findNodeByPath(nodes, path) {
 
 function flattenTree(nodes, maxItems = 200) {
   const items = [];
-  const visit = (node) => {
-    if (items.length >= maxItems) return;
-    items.push({ path: node.path, kind: node.kind });
-    (node.children || []).forEach(visit);
+  const visit = (children) => {
+    for (const node of children) {
+      if (items.length >= maxItems) break;
+      items.push(node);
+      if (node.children?.length) visit(node.children);
+    }
   };
-  nodes.forEach(visit);
+  visit(nodes);
   return items;
-}
-
-function listTreeLevel(nodes, maxItems = 200) {
-  return nodes.slice(0, maxItems).map((node) => ({ path: node.path, kind: node.kind }));
 }
 
 function isTextFileState(file) {
@@ -8606,7 +8552,8 @@ async function aiToolListFiles({ path = "", max_items: maxItems = 200, recursive
   if (normalizedPath && !nodes.length) throw new Error(`Path not found: ${path}`);
   const limit = Math.max(1, Math.min(Number(maxItems) || 200, 1000));
   const sourceNodes = normalizedPath && nodes[0]?.kind === "directory" ? nodes[0].children || [] : nodes;
-  const items = recursive ? flattenTree(nodes, limit) : listTreeLevel(sourceNodes, limit);
+  const listed = recursive ? flattenTree(nodes, limit) : sourceNodes.slice(0, limit);
+  const items = listed.map(({ path, kind }) => ({ path, kind }));
   return { summary: tr("ai.summary.filesListed", { count: items.length, path: normalizedPath || "." }), items };
 }
 
@@ -8673,12 +8620,14 @@ async function decodeTextDocument(blob, fallbackEncoding) {
   return { content, format: decoder.encoding.toUpperCase() + (bom ? " BOM" : "") };
 }
 
-async function aiToolReadFile({ path, offset, limit, max_chars: maxChars } = {}) {
-  const file = await ensureFileState(path, { closed: true });
-  const content = file.model.getValue();
-  const maxLength = clampToolCharLimit(maxChars);
-  const partial = getLineBasedContentSlice(content, { offset, limit, maxChars: maxLength });
-  const result = { path: file.path, language: file.language, dirty: file.dirty, deleted: Boolean(file.deleted), ...partial };
+async function readAiFilePage(path, options, workspace = captureWorkspace()) {
+  const file = await ensureFileState(path, { closed: true, workspace });
+  assertCurrentWorkspace(workspace);
+  return { path: file.path, language: file.language, dirty: file.dirty, deleted: Boolean(file.deleted), ...getLineBasedContentSlice(file.model, options) };
+}
+
+async function aiToolReadFile({ path, offset, limit, cursor, max_chars: maxChars } = {}) {
+  const result = await readAiFilePage(path, { offset, limit, cursor, maxChars });
   return { summary: tr("ai.summary.readFile", { details: formatAiReadFileSummary(result) }), ...result };
 }
 
@@ -8688,7 +8637,6 @@ function formatAiFileSummaryFlags(file) {
 }
 
 function formatAiReadFileSummary(file) {
-  // 行范围可能再次被字符上限截断，只记录起始行，避免声称已读到范围末尾。
   return tr("ai.summary.readDetails", { path: file.path, line: file.start_line ?? 1, returned: file.returned_chars, total: file.content_chars, flags: formatAiFileSummaryFlags(file) });
 }
 
@@ -8963,67 +8911,112 @@ function createVirtualBinaryFileState(path, blob, workspace = captureWorkspace()
   return fileState;
 }
 
-async function aiToolReadFiles({ paths, offset, limit, max_chars_per_file: maxCharsPerFile } = {}) {
-  if (!Array.isArray(paths) || !paths.length) throw new Error("paths is required");
-  const maxChars = clampToolCharLimit(maxCharsPerFile);
+async function aiToolReadFiles({ paths, offset, limit, cursors = {}, max_chars_per_file: maxChars } = {}) {
+  if (!Array.isArray(paths)) throw new Error("paths must be an array");
+  if (!paths.length || paths.length > AI_TOOL_MAX_READ_FILES) {
+    return { ok: false, summary: tr("ai.summary.batchSizeRejected", { count: paths.length, limit: AI_TOOL_MAX_READ_FILES }), requested: paths.length, limit: AI_TOOL_MAX_READ_FILES, files: [] };
+  }
+  if (!cursors || typeof cursors !== "object" || Array.isArray(cursors) || Object.entries(cursors).some(([path, cursor]) => !paths.includes(path) || typeof cursor !== "string")) throw new Error("cursors must map requested paths to their next_cursor");
+  if (Object.keys(cursors).length && (offset != null || limit != null)) throw new Error("Omit offset and limit when using cursors");
+  const workspace = captureWorkspace();
   const files = [];
-  for (const path of paths.slice(0, 20)) {
-    const file = await ensureFileState(path, { closed: true });
-    const content = file.model.getValue();
-    files.push({ path: file.path, language: file.language, dirty: file.dirty, deleted: Boolean(file.deleted), ...getLineBasedContentSlice(content, { offset, limit, maxChars }) });
+  for (const path of paths) {
+    const cursor = Object.hasOwn(cursors, path) ? cursors[path] : undefined;
+    files.push(await readAiFilePage(path, { offset, limit, cursor, maxChars }, workspace));
   }
   return { summary: tr("ai.summary.readFiles", { count: files.length, details: files.map(formatAiReadFileSummary).join("; ") }), files };
 }
 
-function getLineBasedContentSlice(content, { offset, limit, maxChars }) {
-  const text = String(content ?? "");
-  const maxLength = clampToolCharLimit(maxChars);
-  const hasLineRange = offset != null || limit != null;
-  if (!hasLineRange) {
-    const clipped = clipAiToolText(text, maxLength);
-    return { content_chars: clipped.text_chars, returned_chars: clipped.returned_chars, truncated: clipped.truncated, content: clipped.text };
+function getLineBasedContentSlice(model, { offset, limit, cursor, maxChars }) {
+  const totalLines = model.getLineCount();
+  let first = Math.min(totalLines + 1, Math.max(1, Math.floor(Number(offset) || 1)));
+  let last = limit == null ? totalLines : Math.min(totalLines, first - 1 + Math.max(1, Math.floor(Number(limit) || 1)));
+  let normalizeEol = offset != null || limit != null;
+  let resumeAt;
+  const revision = [performance.timeOrigin, workspaceGeneration, model.id, model.getVersionId()].join("/");
+  if (cursor != null) {
+    if (normalizeEol) throw new Error("Omit offset and limit when using cursor");
+    let saved;
+    try { saved = JSON.parse(atob(cursor)); } catch { throw new Error("Invalid read cursor"); }
+    if (!Array.isArray(saved) || saved.length !== 5 || saved[0] !== revision) throw new Error("Invalid or stale cursor. Read the file again.");
+    [, first, last, normalizeEol, resumeAt] = saved;
+    if (![first, last, resumeAt].every(Number.isSafeInteger) || first < 1 || last < first || last > totalLines || typeof normalizeEol !== "boolean") throw new Error("Invalid read cursor");
   }
+  const from = first > totalLines ? model.getValueLength() : model.getOffsetAt({ lineNumber: first, column: 1 });
+  const to = model.getOffsetAt({ lineNumber: last, column: model.getLineMaxColumn(last) });
+  const start = resumeAt ?? from;
+  if (resumeAt != null && (start < from || start >= to)) throw new Error("Invalid read cursor position");
 
-  const lines = text.split(/\r?\n/);
-  const totalLines = lines.length;
-  const startLine = Math.max(1, Math.floor(Number(offset) || 1));
-  const startIndex = Math.min(startLine - 1, totalLines);
-  const maxLines = limit == null ? totalLines - startIndex : Math.max(1, Math.floor(Number(limit) || 1));
-  const endIndex = Math.min(totalLines, startIndex + maxLines);
-  const sliced = lines.slice(startIndex, endIndex).join("\n");
-  const clipped = clipAiToolText(sliced, maxLength);
+  // 旧的按行读取返回 LF，整文件读取保留模型换行。游标始终使用模型的原始偏移。
+  const extraEolUnit = normalizeEol ? model.getEOL().length - 1 : 0;
+  const cap = Math.floor(clampToolCharLimit(maxChars));
+  const startPos = model.getPositionAt(start);
+  const probeEnd = model.getPositionAt(Math.min(to, start + cap * (1 + extraEolUnit) + 2));
+  const available = model.getValueInRange(monaco.Range.fromPositions(startPos, probeEnd),
+    normalizeEol ? monaco.editor.EndOfLinePreference.LF : monaco.editor.EndOfLinePreference.TextDefined);
+  let length = Math.min(cap, available.length);
+  const left = available.charCodeAt(length - 1), right = available.charCodeAt(length);
+  // 保持 CRLF 及 Unicode 代理对完整，下一页从同一字符边界继续。
+  if ((left === 13 && right === 10) || (left >= 0xd800 && left <= 0xdbff && right >= 0xdc00 && right <= 0xdfff)) length--;
+  const content = available.slice(0, length);
+  const next = start + length + (extraEolUnit ? content.split("\n").length - 1 : 0);
   return {
-    start_line: startIndex < totalLines ? startIndex + 1 : totalLines + 1,
-    end_line: endIndex,
+    start_line: first > totalLines ? first : startPos.lineNumber,
+    end_line: length ? model.getPositionAt(next - 1).lineNumber : null,
     total_lines: totalLines,
-    content_chars: sliced.length,
-    returned_chars: clipped.returned_chars,
-    truncated: startIndex > 0 || endIndex < totalLines || clipped.truncated,
-    content: clipped.text,
+    content_chars: to - from - extraEolUnit * Math.max(0, last - first),
+    returned_chars: length,
+    truncated: first > 1 || last < totalLines || start > from || next < to,
+    next_cursor: next < to ? btoa(JSON.stringify([revision, first, last, normalizeEol, next])) : null,
+    content,
   };
 }
 
 async function aiToolSearchText({ query, path = "", max_results: maxResults = 30 } = {}) {
-  if (!query) throw new Error("query is required");
-  const rootNodes = path ? [findNodeByPath(tree.value, normalizeWorkspacePath(path))].filter(Boolean) : tree.value;
-  const fileNodes = flattenTree(rootNodes, 2000).filter((item) => item.kind === "file");
+  if (typeof query !== "string" || !query) throw new Error("query is required");
+  if (/[\r\n]/.test(query)) throw new Error("search_text requires a single-line query. Search for one distinctive line.");
+  const workspace = captureWorkspace();
+  const rawPath = String(path || "").trim();
+  const scope = rawPath && rawPath !== "." ? normalizeWorkspacePath(rawPath) : "";
+  const roots = scope ? [findNodeByPath(tree.value, scope)].filter(Boolean) : tree.value;
+  if (!roots.length && scope) throw new Error(`Path not found: ${scope}`);
+
+  const nodes = flattenTree(roots, AI_TOOL_SEARCH_MAX_NODES + 1);
+  const reasons = [];
+  if (nodes.length > AI_TOOL_SEARCH_MAX_NODES) {
+    nodes.pop();
+    reasons.push("node_limit");
+  }
+  const fileNodes = nodes.filter((node) => node.kind === "file" && (isTextFileState(openFiles.get(node.path)) || isTextEntry(node)));
+  const limit = Math.max(1, Math.min(Math.floor(Number(maxResults)) || 30, 100));
   const results = [];
-  const limit = Math.max(1, Math.min(Number(maxResults) || 30, 100));
-  for (const item of fileNodes) {
-    if (results.length >= limit) break;
+  let scanned = 0, skipped = 0;
+  search: for (const [index, node] of fileNodes.entries()) {
+    let file;
     try {
-      const file = await ensureFileState(item.path, { closed: true });
-      const lines = file.model.getValue().split(/\r?\n/);
-      lines.forEach((line, index) => {
-        if (results.length >= limit || !line.includes(query)) return;
-        const clipped = clipAiToolText(line.trim(), AI_TOOL_SEARCH_LINE_MAX_CHARS);
-        results.push({ path: file.path, line: index + 1, text_chars: clipped.text_chars, returned_chars: clipped.returned_chars, truncated: clipped.truncated, text: clipped.text });
-      });
+      file = await ensureFileState(node.path, { node, workspace, closed: true });
     } catch {
-      // Ignore unreadable files during broad searches.
+      assertCurrentWorkspace(workspace);
+      skipped++;
+      continue;
+    }
+    scanned++;
+    const lineCount = file.model.getLineCount();
+    for (let line = 1; line <= lineCount; line++) {
+      const content = file.model.getLineContent(line);
+      if (!content.includes(query)) continue;
+      const clipped = clipAiToolText(content.trim(), AI_TOOL_SEARCH_LINE_MAX_CHARS);
+      results.push({ path: file.path, line, ...clipped });
+      if (results.length === limit) {
+        if (line < lineCount || index + 1 < fileNodes.length) reasons.push("max_results");
+        break search;
+      }
     }
   }
-  return { summary: tr("ai.summary.search", { count: results.length, path: path || ".", query }), results };
+  if (skipped) reasons.push("unreadable_files");
+  const complete = !reasons.length;
+  const coverage = complete ? tr("ai.summary.searchComplete") : tr("ai.summary.searchPartial", { reasons: reasons.map((reason) => tr(`ai.summary.searchReason.${reason}`)).join(", ") });
+  return { summary: tr("ai.summary.search", { count: results.length, path: scope || ".", query, scanned, skipped, coverage }), complete, incomplete_reasons: reasons, scanned_files: scanned, skipped_files: skipped, results };
 }
 
 async function aiToolRunJavaScript({ reason, code, entry_file: entryFile, format, resolve_from: resolveFrom, cwd, input = {}, env, args, dependencies, registry_url: registryUrl, credentials, proxy_options: proxyOptions = {}, input_files: inputFiles, output_files: outputFiles, output_directories: outputDirectories, timeout_ms: timeoutMs, request_timeout_ms: requestTimeoutMs } = {}, signal, session = getActiveAiSession()) {
@@ -9805,7 +9798,9 @@ async function aiToolAskUser({ question, options } = {}, signal, session = getAc
   const normalizedQuestion = String(question || "").trim();
   if (!normalizedQuestion) throw new Error("question is required");
   const normalizedOptions = normalizeAiUserQuestionOptions(options);
-  if (!normalizedOptions.length) throw new Error("options must contain at least one labeled option");
+  if (options != null && (!Array.isArray(options) || (options.length && !normalizedOptions.length))) {
+    throw new Error("options must be an array of labeled choices");
+  }
   const result = await showAiUserQuestion(session, normalizedQuestion, normalizedOptions, signal);
   if (result === null) {
     if (signal?.aborted) return { ok: false, interrupted: true, execution_state: "finished", question: normalizedQuestion, summary: `${tr("ai.toolInterrupted")}: ${normalizedQuestion}` };
@@ -9842,10 +9837,10 @@ async function aiToolSftpDownloadFile({ connection, remote_path: remotePath, loc
   return submitSftpDownload(config, { localPath, remotePath });
 }
 
-function aiToolSftpListTasks({ status } = {}) {
+function aiToolSftpListTasks({ status, task_id: taskId } = {}) {
   const normalizedStatus = String(status || "").trim().toLowerCase();
   const tasks = sftpTasks
-    .filter((task) => !normalizedStatus || task.status === normalizedStatus)
+    .filter((task) => (!taskId || task.id === taskId) && (!normalizedStatus || task.status === normalizedStatus))
     .map((task) => formatSftpTaskForTool(task));
   return { summary: tr("ai.summary.sftpTasks", { count: tasks.length, details: tasks.map((task) => task.summary).join("; ") || tr("ai.summary.none") }), tasks };
 }
@@ -10136,9 +10131,12 @@ async function aiToolReplaceInFile({ path, old_text: oldText, new_text: newText 
 }
 
 async function aiToolReplaceInFiles({ edits } = {}, session = getActiveAiSession()) {
-  if (!Array.isArray(edits) || !edits.length) throw new Error("edits is required");
+  if (!Array.isArray(edits)) throw new Error("edits must be an array");
+  if (!edits.length || edits.length > AI_TOOL_MAX_EDITS) {
+    return { ok: false, summary: tr("ai.summary.batchSizeRejected", { count: edits.length, limit: AI_TOOL_MAX_EDITS }), requested: edits.length, limit: AI_TOOL_MAX_EDITS, applied: 0, results: [] };
+  }
   const results = [];
-  for (const [index, edit] of edits.slice(0, 50).map((edit, index) => [index, edit])) {
+  for (const [index, edit] of edits.entries()) {
     const editNumber = index + 1;
     try {
       results.push({ index, edit_number: editNumber, ok: true, ...(await aiToolReplaceInFile(edit, session)) });

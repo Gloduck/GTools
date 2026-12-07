@@ -7403,19 +7403,20 @@ function getAiToolDefinitions() {
 
 function getAiAllToolDefinitions() {
   const fileReadCharLimit = { type: "integer", minimum: AI_TOOL_OUTPUT_MIN_CHARS, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, default: AI_TOOL_OUTPUT_DEFAULT_MAX_CHARS };
+  const readBytes = normalizeMemoryLimit(settings.maxMemoryReadBytes, DEFAULT_MAX_MEMORY_READ_BYTES);
+  const writeBytes = normalizeMemoryLimit(settings.maxMemoryWriteBytes, DEFAULT_MAX_MEMORY_WRITE_BYTES);
   const reasonLanguage = getCurrentLocale() === "zh-CN" ? "Chinese" : "English";
   const reasonDescription = `In ${reasonLanguage}, briefly describe what this call does. If it will modify files or configuration, or change remote resources through network requests, you must specify the affected targets and what will change, including changes made by scripts, subcommands, and network requests.`;
   const commandApprovalDescription = "Follow the connection approval policy. With auto_review each command, including whitelisted ones, is reviewed against user authorization, command and target without tool history; inconclusive reviews go to the user. Otherwise auto_approve runs directly; with both off, high-risk or non-whitelisted commands require approval. Only the user changes these settings. Use the built-in approval flow and never bypass a rejection.";
   return [
-    { type: "function", name: "get_tool_availability", description: "Check tools whose availability is unclear or may have changed since the workspace context. Optionally fetch the run_javascript reference.", parameters: { type: "object", properties: {
-      names: { type: "array", items: { type: "string" }, description: "Tool names to check. Omit for all." },
-      include_reference: { type: "boolean", description: "Include the run_javascript module examples, supported APIs and current limits when that tool is selected. Defaults to false." }
+    { type: "function", name: "get_tool_availability", description: "Check tools whose availability is unclear or may have changed since the workspace context.", parameters: { type: "object", properties: {
+      names: { type: "array", items: { type: "string" }, description: "Tool names to check. Omit for all." }
     } } },
     { type: "function", name: "load_credentials", requirements: ["workspace"], description: "Load single-line KEY=VALUE entries from a workspace file into memory. Later loads replace matching keys. Only names and sources are returned. Pass key names in run_javascript.credentials or request_proxy.credentials; SSH and executor shells do not inherit them.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative credential file path." } }, required: ["path"] } },
     { type: "function", name: "list_credentials", requirements: ["workspace"], description: "List loaded credential key names and source files. Values stay private.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "run_javascript", description: aiToolDescription(
-      "Run a complete program in an isolated browser Worker with a subset of Node.js. Supply code or entry_file. For generated code set format explicitly: CommonJS returns module.exports = main(); ESM returns export default await main(). Use string literals for imports and require().",
-      "Read ordinary workspace files via declared inputs. Only changed declared outputs are staged for the user to save. Check ok for success. For supported APIs, dependency examples and limits, call get_tool_availability with names=[\"run_javascript\"] and include_reference=true."
+      aiJavaScriptReference.trim(),
+      `Limits: ${AI_JAVASCRIPT_MAX_PREPARE_REQUEST_COUNT} preparation requests and ${AI_JAVASCRIPT_MAX_REQUEST_COUNT} execution requests. Each input or response, the prepared filesystem, and total downloads per phase are capped at ${readBytes} bytes each. Each output file and all outputs combined are capped at ${writeBytes} bytes. Up to ${AI_JAVASCRIPT_MAX_LOGS} log entries, ${AI_JAVASCRIPT_MAX_RESULT_COLLECTION_ITEMS} items per result collection, and result depth ${AI_JAVASCRIPT_MAX_RESULT_DEPTH}.`
     ), parameters: { type: "object", properties: {
       reason: { type: "string", description: reasonDescription },
       code: { type: "string", maxLength: AI_JAVASCRIPT_MAX_CODE_CHARS, description: "Inline module or script source. Mutually exclusive with entry_file." },
@@ -7577,7 +7578,7 @@ function getAiAllToolDefinitions() {
   ];
 }
 
-function aiToolGetToolAvailability({ names, include_reference: includeReference = false } = {}) {
+function aiToolGetToolAvailability({ names } = {}) {
   const definitions = new Map(getAiAllToolDefinitions().map((tool) => [tool.name, tool]));
   const requestedNames = uniqueStrings(Array.isArray(names) ? names.map((name) => String(name || "").trim()).filter(Boolean) : []);
   const selected = requestedNames.length ? requestedNames : Array.from(definitions.keys());
@@ -7591,18 +7592,6 @@ function aiToolGetToolAvailability({ names, include_reference: includeReference 
       available: availability.available,
       unavailable_reason: availability.reason || "",
       ...(tool.name === "run_javascript" ? { capabilities: { files: isWorkspaceLoaded(), direct_network: true, proxy_network: isBackendEnabled() } } : {}),
-      ...(tool.name === "run_javascript" && includeReference ? { reference: {
-        guide: aiJavaScriptReference,
-        limits: {
-          preparation_requests: AI_JAVASCRIPT_MAX_PREPARE_REQUEST_COUNT,
-          execution_requests: AI_JAVASCRIPT_MAX_REQUEST_COUNT,
-          read_bytes: normalizeMemoryLimit(settings.maxMemoryReadBytes, DEFAULT_MAX_MEMORY_READ_BYTES),
-          write_bytes: normalizeMemoryLimit(settings.maxMemoryWriteBytes, DEFAULT_MAX_MEMORY_WRITE_BYTES),
-          log_entries: AI_JAVASCRIPT_MAX_LOGS,
-          result_collection_entries: AI_JAVASCRIPT_MAX_RESULT_COLLECTION_ITEMS,
-          result_depth: AI_JAVASCRIPT_MAX_RESULT_DEPTH,
-        },
-      } } : {}),
       requirements: (tool.requirements || []).map((requirement) => {
         const status = getAiRequirementStatus(requirement);
         return { name: requirement, available: status.met, reason: status.met ? "" : status.reason };

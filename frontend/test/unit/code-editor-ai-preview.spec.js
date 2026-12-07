@@ -9,13 +9,14 @@ test.use({
     },
 });
 
-async function setup(page, {backend = false} = {}) {
+async function setup(page, {backend = false, memoryLimits = {}} = {}) {
     const requests = [];
     let pending = [], sequence = 0;
-    await page.addInitScript((backend) => {
+    await page.addInitScript(({backend, memoryLimits}) => {
         if (window !== window.top) return;
         localStorage.setItem('ui-locale', 'en-US');
         localStorage.setItem('browser-code-editor-settings', JSON.stringify({
+            ...memoryLimits,
             ai: {apiKey: 'test-key', agentModels: 'test-model', baseUrl: 'https://api.openai.com/v1'},
             backend: {enabled: backend, baseUrl: location.origin},
         }));
@@ -25,7 +26,7 @@ async function setup(page, {backend = false} = {}) {
             window.displayRequests++;
             return getDisplayMedia(...args);
         };
-    }, backend);
+    }, {backend, memoryLimits});
     await page.route('https://api.openai.com/v1/responses', async (route) => {
         requests.push(route.request().postDataJSON());
         const output = pending;
@@ -143,23 +144,30 @@ test('可选预览数值 null 使用默认值，自由 JSON 保留 null', async 
     expect(evaluate.parameters.required).toContain('code');
 });
 
-test('JavaScript 参考资料只在请求时返回，并带上当前运行限制', async ({page}) => {
-    const ai = await setup(page);
+test('JavaScript 用法和当前限额随工具定义发送，首轮可直接执行多个脚本', async ({page}) => {
+    const memoryLimits = {maxMemoryReadBytes: 2 * 1024 * 1024, maxMemoryWriteBytes: 3 * 1024 * 1024};
+    const ai = await setup(page, {memoryLimits});
     const {results} = await ai.run([
-        ['get_tool_availability', {names: ['run_javascript']}],
-        ['get_tool_availability', {names: ['run_javascript', 'ask_user'], include_reference: true}],
+        ['run_javascript', {reason: '检查文件名', format: 'commonjs', code: 'module.exports = require("node:path").basename("/dir/a.txt");'}],
+        ['run_javascript', {reason: '读取输入值', format: 'module', code: 'export default input.value;', input: {value: 42}}],
     ]);
-    expect(results[0].tools[0]).not.toHaveProperty('reference');
-    expect(results[0].tools[0].capabilities.files).toBe(true);
-    const [javascript, question] = results[1].tools;
-    expect(question).not.toHaveProperty('reference');
-    expect(javascript.reference.guide).toContain('UNSUPPORTED_ESM_CYCLE');
-    expect(javascript.reference.guide).toContain('jpeg-js@0.4.4');
-    expect(javascript.reference.limits.execution_requests).toBeGreaterThan(0);
-    expect(javascript.reference.limits.read_bytes).toBeGreaterThan(0);
-    const definition = ai.requests[0].tools.find((tool) => tool.name === 'run_javascript');
-    expect(definition.description).toContain('include_reference');
-    expect(definition.description).not.toContain('UNSUPPORTED_ESM_CYCLE');
+    expect(results[0]).toMatchObject({ok: true, result: {text: 'a.txt', truncated: false}});
+    expect(results[1]).toMatchObject({ok: true, result: {default: 42}});
+    expect(ai.requests).toHaveLength(2);
+
+    const {results: [availability]} = await ai.run([['get_tool_availability', {names: ['run_javascript']}]]);
+    expect(availability.tools[0]).toMatchObject({name: 'run_javascript', available: true, capabilities: {files: true}});
+    expect(availability.tools[0]).not.toHaveProperty('reference');
+    for (const request of ai.requests) {
+        const tools = request.tools;
+        const definition = tools.find((tool) => tool.name === 'run_javascript');
+        expect(definition.description).toContain('jpeg-js@0.4.4');
+        expect(definition.description).toContain('UNSUPPORTED_ESM_CYCLE');
+        expect(definition.description).toContain(`${memoryLimits.maxMemoryReadBytes} bytes`);
+        expect(definition.description).toContain(`${memoryLimits.maxMemoryWriteBytes} bytes`);
+        const status = tools.find((tool) => tool.name === 'get_tool_availability');
+        expect(Object.keys(status.parameters.properties)).toEqual(['names']);
+    }
 });
 
 test('entry_file 可搭配 code null，GET 接受 body null 但拒绝空字符串', async ({page}) => {

@@ -332,6 +332,64 @@ test('打断会话 A 的新消息不影响会话 B 的流和上下文', async ({
     await expectRequestCount(page, 3);
 });
 
+test('聊天框粘贴截图保留选中文字，并在发送时附上图片', async ({page}) => {
+    await openAi(page);
+    await page.context().grantPermissions(['clipboard-write']);
+    const prompt = page.locator('.ai-chat-form textarea');
+    const attachments = page.locator('.ai-attachment-chip');
+    await prompt.fill('原来的草稿');
+    await prompt.press('ControlOrMeta+a');
+    await page.evaluate(async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const image = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+        await navigator.clipboard.write([new ClipboardItem({'image/png': image})]);
+    });
+    await prompt.press('ControlOrMeta+v');
+    await expect(attachments).toHaveCount(1);
+    await expect(prompt).toHaveValue('原来的草稿');
+    await attachments.getByRole('button').click();
+    await expect(attachments).toHaveCount(0);
+    await prompt.press('ControlOrMeta+v');
+    await expect(attachments).toHaveCount(1);
+    await expectRequestCount(page, 0);
+
+    await page.evaluate(() => navigator.clipboard.writeText('请看截图'));
+    await prompt.press('ControlOrMeta+a');
+    await prompt.press('ControlOrMeta+v');
+    await expect(prompt).toHaveValue('请看截图');
+    await page.getByRole('button', {name: '发送', exact: true}).click();
+    await expectRequestCount(page, 1);
+    const content = (await requests(page))[0].body.input.at(-1).content;
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('请看截图')}));
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_image', image_url: expect.stringMatching(/^data:image\/png;base64,iVBOR/)}));
+    await complete(page, 0, {output: [assistantMessage('收到截图。')]});
+    await expectIdle(page);
+});
+
+test('复制多个文本文件到聊天框后可直接发送文件正文', async ({page}) => {
+    await openAi(page);
+    const prompt = page.locator('.ai-chat-form textarea');
+    await prompt.evaluate(element => {
+        const clipboardData = new DataTransfer();
+        clipboardData.items.add(new File(['第一份正文'], '1.txt', {type: 'text/plain'}));
+        clipboardData.items.add(new File(['# 第二份正文'], '2.md'));
+        element.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
+    });
+    const attachments = page.locator('.ai-attachment-chip');
+    await expect(attachments).toHaveCount(2);
+    await expect(attachments.nth(0)).toHaveAttribute('title', '1.txt');
+    await expect(attachments.nth(1)).toHaveAttribute('title', '2.md');
+    await expect(prompt).toHaveValue('');
+    await page.getByRole('button', {name: '发送', exact: true}).click();
+    await expectRequestCount(page, 1);
+    const content = (await requests(page))[0].body.input.at(-1).content;
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('第一份正文')}));
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('# 第二份正文')}));
+    await complete(page, 0, {output: [assistantMessage('收到文件。')]});
+    await expectIdle(page);
+});
+
 for (const readFails of [false, true]) {
 test(`附件准备期间修改草稿并停止，迟到读取不能清除新草稿或在其他会话复活（读取失败：${readFails}）`, async ({page}) => {
     await openAi(page);

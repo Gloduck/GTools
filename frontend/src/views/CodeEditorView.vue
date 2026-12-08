@@ -390,7 +390,7 @@
             </div>
           </div>
           <form class="ai-chat-form" @submit.prevent="sendAiPrompt">
-            <textarea v-model="aiPrompt" :placeholder="tr('ai.placeholder')" rows="4" @keydown="handleAiPromptKeydown"></textarea>
+            <textarea v-model="aiPrompt" :placeholder="tr('ai.placeholder')" rows="4" @keydown="handleAiPromptKeydown" @paste="handleAiPromptPaste"></textarea>
             <input ref="aiAttachmentInput" class="ai-attachment-input" type="file" multiple accept="text/*,image/png,image/jpeg,image/webp,.json,.js,.jsx,.ts,.tsx,.vue,.css,.scss,.html,.md,.xml,.yaml,.yml,.java,.py,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.sql" @change="handleAiAttachmentSelection" />
             <div v-if="aiAttachments.length" class="ai-attachment-list">
               <span v-for="attachment in aiAttachments" :key="attachment.id" class="ai-attachment-chip" :title="attachment.name">
@@ -6540,10 +6540,26 @@ function isAiTextareaSubmitEvent(event) {
   return event.key === "Enter" && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey && !event.isComposing;
 }
 
-async function handleAiAttachmentSelection(event) {
+function handleAiPromptPaste(event) {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  const files = clipboard.files.length
+    ? Array.from(clipboard.files)
+    : Array.from(clipboard.items || [], (item) => item.getAsFile()).filter(Boolean);
+  if (!files.length) return;
+  // 剪贴板同时提供文件和文字时，保留输入框原生的文字粘贴行为。
+  if (!clipboard.getData("text/plain")) event.preventDefault();
+  return addAiAttachments(files);
+}
+
+function handleAiAttachmentSelection(event) {
   const input = event.target;
   const files = Array.from(input.files || []);
   input.value = "";
+  return addAiAttachments(files);
+}
+
+async function addAiAttachments(files) {
   if (!files.length) return;
   const existingKeys = new Set(aiAttachments.value.map(getAiAttachmentFileKey));
   const additions = files.filter((file) => !existingKeys.has(getAiAttachmentFileKey(file)));

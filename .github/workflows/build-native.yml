@@ -114,7 +114,6 @@ jobs:
           java-version: '17'
           distribution: 'graalvm'
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          components: 'native-image'
           cache: 'maven'
 
       - name: Set up MSVC for native image

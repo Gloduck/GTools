@@ -693,8 +693,9 @@
           </label>
           <section class="setting-row keybinding-card">
             <div class="setting-title-row">
-              <span>{{ tr('settings.exportUrl') }}</span>
+              <span>{{ tr('settings.urlTransfer') }}</span>
               <button type="button" @click="exportSettingsUrl">{{ tr('settings.copyExportUrl') }}</button>
+              <button type="button" @click="importSettingsFromPaste">{{ tr('settings.importUrl') }}</button>
             </div>
             <small class="setting-hint">{{ tr('settings.exportUrlHint') }}</small>
           </section>
@@ -8279,12 +8280,26 @@ function loadSettings() {
 }
 
 async function promptImportSettingsFromUrl() {
-  if (!readSettingsUrlValue()) return;
+  if (!new URLSearchParams(window.location.hash.slice(1)).has(SETTINGS_URL_PARAM)) return;
+  const url = window.location.href;
+  removeSettingsFromUrl();
+  await confirmImportSettings(url);
+}
+
+async function importSettingsFromPaste() {
+  const input = await showPrompt(tr("settings.pasteUrl"), "", { title: tr("settings.importUrl") });
+  if (input != null) await confirmImportSettings(input.trim());
+}
+
+async function confirmImportSettings(url) {
   let imported;
   try {
-    imported = normalizeSettings(await readSettingsFromUrl());
+    const encoded = new URLSearchParams(new URL(url).hash.slice(1)).get(SETTINGS_URL_PARAM);
+    if (!encoded) throw new Error("Missing settings");
+    const snapshot = JSON.parse(await decodeSettingsFromUrl(encoded));
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) throw new Error("Invalid settings");
+    imported = normalizeSettings(snapshot);
   } catch {
-    removeSettingsFromUrl();
     await showAlert(tr("settings.importInvalid"), { title: tr("settings.importTitle"), tone: "danger" });
     return;
   }
@@ -8303,7 +8318,6 @@ async function promptImportSettingsFromUrl() {
   } else {
     setStatus(tr("settings.importSkipped"), SETTINGS_URL_PARAM);
   }
-  removeSettingsFromUrl();
 }
 
 function normalizeSettings(value = {}) {
@@ -8354,16 +8368,6 @@ function normalizeStoredSshConfig(value) {
   const config = normalizeSshConfig(value);
   if (!config.id) config.id = createSshConfigId();
   return config.name || config.host ? config : null;
-}
-
-function readSettingsUrlValue() {
-  return new URLSearchParams(window.location.hash.replace(/^#/, "")).get(SETTINGS_URL_PARAM);
-}
-
-async function readSettingsFromUrl() {
-  const encoded = readSettingsUrlValue();
-  if (!encoded) return null;
-  return JSON.parse(await decodeSettingsFromUrl(encoded));
 }
 
 function removeSettingsFromUrl() {

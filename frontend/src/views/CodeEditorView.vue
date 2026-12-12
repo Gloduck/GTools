@@ -37,7 +37,13 @@
           </button>
         </header>
         <div class="panel-actions">
-          <button :title="tr('action.openFolder')" @click="openFolder">{{ tr('action.openFolder') }}</button>
+          <div class="folder-picker">
+            <button type="button" :title="tr('action.openFolder')" @click="openFolder">{{ tr('action.openFolder') }}</button>
+            <button type="button" class="folder-history-toggle" :title="tr('action.recentFolders')" :aria-label="tr('action.recentFolders')"
+                    :aria-expanded="recentFolderMenu?.area === 'sidebar'" aria-controls="recent-folder-menu" @click.stop="toggleRecentFolders($event, 'sidebar')">
+              <span class="codicon codicon-chevron-down" aria-hidden="true"></span>
+            </button>
+          </div>
           <button :title="tr('action.openBrowserFolder')" @click="openBrowserFolder">{{ tr('action.openBrowserFolder') }}</button>
           <button class="danger" :title="tr('action.clearBrowserFolder')" :disabled="rootKind !== 'opfs'" @click="clearBrowserFolder">{{ tr('action.clearBrowserFolder') }}</button>
         </div>
@@ -728,7 +734,13 @@
         <div v-show="!activePath && !activeDiffPath && !activeSshTerminal && !activeGitTab" class="empty-state">
           <h2>{{ tr('empty.title') }}</h2>
           <p>{{ tr('empty.description') }}</p>
-          <button @click="openFolder">{{ tr('action.openFolder') }}</button>
+          <div class="folder-picker">
+            <button type="button" :title="tr('action.openFolder')" @click="openFolder">{{ tr('action.openFolder') }}</button>
+            <button type="button" class="folder-history-toggle" :title="tr('action.recentFolders')" :aria-label="tr('action.recentFolders')"
+                    :aria-expanded="recentFolderMenu?.area === 'empty'" aria-controls="recent-folder-menu" @click.stop="toggleRecentFolders($event, 'empty')">
+              <span class="codicon codicon-chevron-down" aria-hidden="true"></span>
+            </button>
+          </div>
         </div>
         <div ref="editorHost" class="monaco-host" :class="{ visible: activeTextFile && !activeDiffPath && !activeSshTerminal }" :aria-label="tr('editor.aria')"></div>
         <div v-if="displayedImageFile && !activeSshTerminal" class="image-preview" :aria-label="tr('imagePreview.aria')" @click="focusActivePreviewEditor">
@@ -822,6 +834,19 @@
         </div>
       </footer>
     </main>
+
+    <div v-if="recentFolderMenu?.entries" id="recent-folder-menu" ref="recentFolderMenuElement" class="context-menu recent-folder-menu"
+         role="group" tabindex="-1" :aria-label="tr('action.recentFolders')" :style="{ left: recentFolderMenu.x + 'px', top: recentFolderMenu.y + 'px' }"
+         @click.stop @keydown.esc.stop.prevent="closeRecentFolders" @focusout="onRecentFoldersFocusOut">
+      <small v-if="!recentFolderMenu.entries.length">{{ tr('workspace.noRecentFolders') }}</small>
+      <div v-for="entry in recentFolderMenu.entries" :key="entry.id" class="recent-folder-row">
+        <button type="button" class="recent-folder-name" :title="entry.name" @click="openRecentWorkspace(entry)">{{ entry.name }}</button>
+        <button type="button" class="recent-folder-remove" :title="tr('action.forgetFolder', {name: entry.name})"
+                :aria-label="tr('action.forgetFolder', {name: entry.name})" @click="forgetRecentWorkspace(entry.id)">
+          <span class="codicon codicon-trash" aria-hidden="true"></span>
+        </button>
+      </div>
+    </div>
 
     <div v-show="contextMenu.visible" class="context-menu visible" role="menu" :aria-label="tr('menu.fileTree')" :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }" @click.stop>
       <button type="button" role="menuitem" @click="runContextAction('new-file')">{{ tr('action.newFile') }}</button>
@@ -1089,6 +1114,7 @@
 
 <script setup>
 import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from "vue";
+import { EditorDatabase } from "@/shared/editor-database.js";
 import { createLocalExecutorSession } from "@/shared/local-executor/session.js";
 import { COMMAND_WHITELIST_TEMPLATES } from "@/shared/command-presets.js";
 import { normalizeCommandWhitelist, normalizeMainCommands, normalizeCommandApprovalSettings, getCommandApprovalReason } from "@/shared/command-whitelist.js";
@@ -1137,6 +1163,8 @@ const gitSelections = reactive({
   worktree: { paths: new Set(), anchor: "" },
 });
 const gitMenuElement = ref(null);
+const recentFolderMenu = shallowRef(null);
+const recentFolderMenuElement = ref(null);
 const gitPreviewHost = ref(null);
 const editorTabsHost = ref(null);
 const gitPreview = reactive({ loading: false, error: "", versionLabel: "", formatNote: "" });
@@ -1153,9 +1181,6 @@ let gitPreviewEditor;
 const STORAGE_KEY = "browser-code-editor-settings";
 const CODE_EDITOR_WEB_PATH = "/codeEditor";
 const CODE_EDITOR_PWA_PATH = "/codeEditor/pwa/";
-const AI_SESSION_DATABASE_NAME = "browser-code-editor";
-const AI_SESSION_DATABASE_VERSION = 1;
-const AI_SESSION_STORE_NAME = "aiSessions";
 const SETTINGS_URL_PARAM = "settings";
 const MEBIBYTE = 1024 * 1024;
 const DEFAULT_MAX_MEMORY_READ_BYTES = 50 * MEBIBYTE;
@@ -1181,69 +1206,6 @@ const DEFAULT_PREVIEW_WIDTH = 480;
 const AI_MESSAGES_BOTTOM_TOLERANCE_PX = 2;
 const defaultSettings = { theme: "vs-dark", locale: "zh-CN", fontSize: 14, wordWrap: false, minimap: true, maxMemoryReadBytes: DEFAULT_MAX_MEMORY_READ_BYTES, maxMemoryWriteBytes: DEFAULT_MAX_MEMORY_WRITE_BYTES, shortcuts: { ...vscodeShortcuts }, git: { name: "", email: "" }, ai: { ...defaultAiSettings }, backend: { ...defaultBackendSettings }, ssh: { ...defaultSshSettings }, localExecutor: normalizeLocalExecutorSettings() };
 
-class AiSessionStore {
-  constructor() {
-    this.databasePromise = null;
-  }
-
-  async list() {
-    const database = await this.open();
-    const transaction = database.transaction(AI_SESSION_STORE_NAME, "readonly");
-    const completed = waitForAiSessionTransaction(transaction);
-    const records = await waitForAiSessionRequest(transaction.objectStore(AI_SESSION_STORE_NAME).getAll());
-    await completed;
-    return records.sort((left, right) => Number(right.updatedAt || 0) - Number(left.updatedAt || 0));
-  }
-
-  async replace(records) {
-    const database = await this.open();
-    const transaction = database.transaction(AI_SESSION_STORE_NAME, "readwrite");
-    const completed = waitForAiSessionTransaction(transaction);
-    const store = transaction.objectStore(AI_SESSION_STORE_NAME);
-    store.clear();
-    records.forEach((record) => store.put(record));
-    await completed;
-  }
-
-  async open() {
-    if (!globalThis.indexedDB) throw new Error("IndexedDB is unavailable");
-    if (!this.databasePromise) {
-      const request = globalThis.indexedDB.open(AI_SESSION_DATABASE_NAME, AI_SESSION_DATABASE_VERSION);
-      this.databasePromise = waitForAiSessionRequest(request, (event) => {
-        const database = event.target.result;
-        if (!database.objectStoreNames.contains(AI_SESSION_STORE_NAME)) {
-          const store = database.createObjectStore(AI_SESSION_STORE_NAME, { keyPath: "id" });
-          store.createIndex("updatedAt", "updatedAt");
-        }
-      });
-    }
-    return this.databasePromise;
-  }
-
-  async close() {
-    if (!this.databasePromise) return;
-    const database = await this.databasePromise;
-    database.close();
-    this.databasePromise = null;
-  }
-}
-
-function waitForAiSessionRequest(request, onUpgradeNeeded) {
-  return new Promise((resolve, reject) => {
-    if (onUpgradeNeeded) request.onupgradeneeded = onUpgradeNeeded;
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error || new Error("IndexedDB request failed"));
-    request.onblocked = () => reject(new Error("IndexedDB request was blocked"));
-  });
-}
-
-function waitForAiSessionTransaction(transaction) {
-  return new Promise((resolve, reject) => {
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error || new Error("IndexedDB transaction failed"));
-    transaction.onabort = () => reject(transaction.error || new Error("IndexedDB transaction was aborted"));
-  });
-}
 const AI_COMPLETION_MANUAL_PREFIX_CHARS = 500;
 const AI_COMPLETION_MANUAL_SUFFIX_CHARS = 500;
 const AI_COMPLETION_MANUAL_MAX_OUTPUT_TOKENS = 512;
@@ -1524,7 +1486,7 @@ const sftpDialog = reactive({ visible: false, mode: "upload", connectionId: "", 
 const sftpTasks = reactive([]);
 const sftpTasksCollapsed = ref(true);
 const aiCredentialStore = markRaw(new AiCredentialStore());
-const aiSessionStore = markRaw(new AiSessionStore());
+const editorDatabase = markRaw(new EditorDatabase());
 let disableEditorPwa = null;
 let aiSessionSerial = 0;
 const aiSessions = reactive([]);
@@ -1793,7 +1755,7 @@ onBeforeUnmount(() => {
   aiSessions.forEach((session) => session.titleAbortController?.abort());
   flushAiSessionChanges();
   aiSessionStorageClosed = true;
-  void aiSessionPersistTask.then(() => aiSessionStore.close()).catch((error) => console.warn("Failed to close AI session storage", error));
+  void aiSessionPersistTask.then(() => editorDatabase.close()).catch((error) => console.warn("Failed to close AI session storage", error));
   aiSessions.forEach((session) => disposeAiMessageResources(session.messages));
   closeAllSshSessions({ disposeTerminal: true });
   diffEditor.value?.setModel(null);
@@ -3918,10 +3880,77 @@ async function openFolder() {
   }
   try {
     const handle = markRaw(await window.showDirectoryPicker({ mode: "readwrite" }));
-    await activateWorkspace(handle, handle.name, "local");
-    setStatus(tr("status.openedFolder", { name: handle.name }), tr("status.permissionGranted"));
+    await openLocalWorkspace(handle);
   } catch (error) {
     if (error.name !== "AbortError") reportError("error.openFolder", error);
+  }
+}
+
+async function toggleRecentFolders(event, area) {
+  const previous = recentFolderMenu.value;
+  hideAllContextMenus();
+  if (previous?.area === area) return;
+  const trigger = event.currentTarget;
+  const rect = trigger.parentElement.getBoundingClientRect();
+  const menu = shallowReactive({ area, trigger, entries: null, x: rect.left, y: rect.bottom + 4 });
+  recentFolderMenu.value = menu;
+  try {
+    menu.entries = await editorDatabase.listRecentWorkspaces();
+    await nextTick();
+    if (recentFolderMenu.value !== menu) return;
+    const element = recentFolderMenuElement.value;
+    menu.x = Math.max(4, Math.min(rect.left, window.innerWidth - element.offsetWidth - 4));
+    if (menu.y + element.offsetHeight > window.innerHeight) menu.y = Math.max(4, rect.top - element.offsetHeight - 4);
+    (element.querySelector("button") || element).focus({ preventScroll: true });
+  } catch (error) {
+    if (recentFolderMenu.value !== menu) return;
+    closeRecentFolders();
+    reportError("error.workspaceHistory", error);
+  }
+}
+
+function closeRecentFolders() {
+  recentFolderMenu.value?.trigger.focus({ preventScroll: true });
+  recentFolderMenu.value = null;
+}
+
+function onRecentFoldersFocusOut(event) {
+  if (event.relatedTarget && event.relatedTarget !== recentFolderMenu.value?.trigger && !event.currentTarget.contains(event.relatedTarget)) {
+    recentFolderMenu.value = null;
+  }
+}
+
+async function forgetRecentWorkspace(id) {
+  const menu = recentFolderMenu.value;
+  try {
+    await editorDatabase.removeRecentWorkspace(id);
+    if (recentFolderMenu.value !== menu) return;
+    menu.entries = menu.entries.filter(entry => entry.id !== id);
+    await nextTick();
+    if (recentFolderMenu.value === menu) recentFolderMenuElement.value.focus({ preventScroll: true });
+  } catch (error) {
+    reportError("error.workspaceHistory", error);
+  }
+}
+
+async function openRecentWorkspace(entry) {
+  closeRecentFolders();
+  try {
+    await openLocalWorkspace(entry.handle, entry.id);
+  } catch (error) {
+    reportError("error.openRecentWorkspace", error);
+  }
+}
+
+async function openLocalWorkspace(handle, recentId) {
+  const opened = await activateWorkspace(handle, handle.name, "local", recentId !== undefined);
+  if (!opened) return;
+  setStatus(tr("status.openedFolder", { name: handle.name }), tr("status.permissionGranted"));
+  try {
+    await editorDatabase.rememberWorkspace(handle, recentId);
+  } catch (error) {
+    setStatus(tr("status.openedFolder", { name: handle.name }), tr("error.workspaceHistory"));
+    console.warn("Failed to remember workspace", error);
   }
 }
 
@@ -3985,7 +4014,7 @@ async function clearBrowserFolder() {
   }
 }
 
-async function activateWorkspace(handle, name, kind) {
+async function activateWorkspace(handle, name, kind, fromHistory = false) {
   const nextFileSystem = markRaw(createFileSystem({
     type: kind,
     config: { handle },
@@ -3993,6 +4022,12 @@ async function activateWorkspace(handle, name, kind) {
   }));
   const nextSession = markRaw(new FileSession({ fileSystem: nextFileSystem }));
   await nextSession.checkAccess("", { writable: true, request: true });
+  // 历史句柄可能指向已移动或删除的目录，先验证再替换当前工作区。
+  if (fromHistory) await handle.values().next();
+  if (kind === "local" && rootHandle.value) {
+    if (rootKind.value === kind && await handle.isSameEntry?.(rootHandle.value)) return true;
+    if (hasUnsavedFiles() && !await showConfirm(tr("confirm.switchWorkspace"))) return false;
+  }
   cancelRunningSftpTasks();
   workspaceGeneration += 1;
   resetWorkspaceState();
@@ -4000,7 +4035,7 @@ async function activateWorkspace(handle, name, kind) {
   rootName.value = name;
   rootKind.value = kind;
   fileSession.value = nextSession;
-  await refreshTree({ collapseAll: true });
+  return refreshTree({ collapseAll: true });
 }
 
 function resetWorkspaceEditorState() {
@@ -5098,6 +5133,7 @@ function hideContextMenu() {
 }
 
 function hideAllContextMenus() {
+  recentFolderMenu.value = null;
   gitFileMenu.value = null;
   hideContextMenu();
   hideChangesContextMenu();
@@ -6017,7 +6053,7 @@ function createAiSession(options = {}) {
 
 async function restoreSavedAiSessions() {
   try {
-    const stored = await aiSessionStore.list();
+    const stored = await editorDatabase.listAiSessions();
     const sessions = stored.map(normalizeStoredAiSession).filter(Boolean);
     if (sessions.length) {
       updatingAiSessionTimestamps = true;
@@ -6025,10 +6061,11 @@ async function restoreSavedAiSessions() {
       updatingAiSessionTimestamps = false;
       aiSessionSerial = Math.max(sessions.length, ...sessions.map((session) => getAiSessionSerialFromId(session.id)));
     }
+    // 数据库升级若被旧标签页阻塞，避免用尚未加载的空列表覆盖历史会话。
+    aiSessionsReady = true;
   } catch (error) {
     console.warn("Failed to load saved AI sessions", error);
   } finally {
-    aiSessionsReady = true;
     resetAiSessionDraft();
     refreshAiSessionFingerprints();
     queuePersistSavedAiSessions();
@@ -6142,7 +6179,7 @@ function queuePersistSavedAiSessions() {
       while (aiSessionPersistPending) {
         aiSessionPersistPending = false;
         try {
-          await aiSessionStore.replace(aiSessions.filter((session) => session.saved).map(serializeAiSession));
+          await editorDatabase.replaceAiSessions(aiSessions.filter((session) => session.saved).map(serializeAiSession));
         } catch (error) {
           console.warn("Failed to save AI sessions", error);
         }
@@ -10492,6 +10529,10 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .empty-state button { padding: 7px 10px; }
 .code-editor-view .panel-actions button { min-width: 0; padding-inline: 3px; overflow: hidden; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .code-editor-view .panel-actions button.danger { color: #ffb3b3; }
+.code-editor-view .folder-picker { display: inline-flex; min-width: 0; }
+.code-editor-view .folder-picker > button:first-child { flex: 1; border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.code-editor-view .folder-picker .folder-history-toggle { display: grid; place-items: center; padding-inline: 3px; border-left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.code-editor-view .folder-history-toggle .codicon { font-size: 12px; }
 .code-editor-view .workspace-card { display: grid; gap: 3px; margin: 0 12px 8px; padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); }
 .code-editor-view .workspace-name { overflow: hidden; font-size: 13px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 .code-editor-view .workspace-card small { color: var(--muted); }
@@ -10521,6 +10562,11 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .context-menu { position: fixed; z-index: 20; display: grid; min-width: 190px; padding: 4px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); box-shadow: 0 12px 32px var(--shadow); }
 .code-editor-view .context-menu button { width: 100%; padding: 7px 10px; border: 0; border-radius: 4px; background: transparent; color: var(--text); text-align: left; }
 .code-editor-view .context-menu button:hover:not(:disabled) { background: var(--context-hover); border-color: transparent; }
+.code-editor-view .recent-folder-menu { max-width: min(300px, 90vw); min-width: min(190px, 90vw); max-height: min(280px, 45vh); overflow: auto; }
+.code-editor-view .recent-folder-menu small { padding: 6px; color: var(--muted); }
+.code-editor-view .recent-folder-row { display: flex; align-items: stretch; }
+.code-editor-view .recent-folder-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-editor-view .recent-folder-row .recent-folder-remove { display: grid; place-items: center; width: auto; padding: 5px 8px; color: var(--muted); }
 .code-editor-view .context-menu button.danger { color: #ffb3b3; }
 .code-editor-view .context-separator { height: 1px; margin: 4px 6px; background: var(--border); }
 .code-editor-view .settings-list { display: grid; gap: 12px; padding: 0 14px 18px; overflow: auto; }

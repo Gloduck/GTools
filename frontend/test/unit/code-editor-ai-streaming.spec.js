@@ -565,3 +565,89 @@ function textDelta(delta) {
 function assistantMessage(text) {
     return {type: 'message', id: 'message-1', role: 'assistant', status: 'completed', content: [{type: 'output_text', text, annotations: []}]};
 }
+
+test('屏幕常亮随并发任务、页面可见性和设置同步，迟到的锁会释放', async ({page}) => {
+    await page.addInitScript(() => {
+        window.wakeRequests = [];
+        Object.defineProperty(navigator, 'wakeLock', {value: {
+            request(type) {
+                if (type !== 'screen') throw new Error('Unexpected wake lock type');
+                const lock = new EventTarget();
+                lock.released = false;
+                lock.release = async () => {
+                    lock.released = true;
+                    lock.dispatchEvent(new Event('release'));
+                };
+                return new Promise(resolve => window.wakeRequests.push({lock, grant: () => resolve(lock)}));
+            },
+        }});
+    });
+    await openAi(page);
+    await sendPrompt(page, '任务 A');
+    await expectRequestCount(page, 1);
+    const settings = page.getByRole('button', {name: '设置', exact: true});
+    const agent = page.getByRole('button', {name: 'AI 助手', exact: true});
+    const option = page.getByRole('checkbox', {name: 'AI 任务运行时保持屏幕常亮'});
+    const locks = () => page.evaluate(() => window.wakeRequests.map(({lock}) => lock.released));
+    await settings.click();
+    await expect(option).not.toBeChecked();
+    expect(await locks()).toEqual([]);
+    await option.check();
+    await expect.poll(locks).toEqual([false]);
+    await option.uncheck();
+    await page.evaluate(() => window.wakeRequests[0].grant());
+    await expect.poll(locks).toEqual([true]);
+    await option.check();
+    await expect.poll(locks).toEqual([true, false]);
+    await page.evaluate(() => window.wakeRequests[1].grant());
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('browser-code-editor-settings')).ai.keepScreenAwake)).toBe(true);
+
+    await agent.click();
+    await page.getByRole('button', {name: '新建会话', exact: true}).click();
+    await sendPrompt(page, '任务 B');
+    await expectRequestCount(page, 2);
+    await page.getByRole('button', {name: '停止 AI 任务', exact: true}).click();
+    await expectIdle(page);
+    expect(await locks()).toEqual([true, false]);
+    const setVisibility = state => page.evaluate(value => {
+        Object.defineProperty(document, 'visibilityState', {value, configurable: true});
+        document.dispatchEvent(new Event('visibilitychange'));
+    }, state);
+    await setVisibility('hidden');
+    await expect.poll(locks).toEqual([true, true]);
+    await setVisibility('visible');
+    await expect.poll(locks).toEqual([true, true, false]);
+    await page.evaluate(() => window.wakeRequests[2].grant());
+    await complete(page, 0, {output: [assistantMessage('完成')]});
+    await expect.poll(locks).toEqual([true, true, true]);
+});
+
+test('浏览器不支持屏幕常亮时禁用开关，AI 仍可正常完成', async ({page}) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'wakeLock', {value: undefined}));
+    await openAi(page);
+    await page.getByRole('button', {name: '设置', exact: true}).click();
+    await expect(page.getByRole('checkbox', {name: 'AI 任务运行时保持屏幕常亮'})).toBeDisabled();
+    await page.getByRole('button', {name: 'AI 助手', exact: true}).click();
+    await sendPrompt(page, '继续任务');
+    await expectRequestCount(page, 1);
+    await complete(page, 0, {output: [assistantMessage('完成')]});
+    await expectIdle(page);
+});
+
+test('系统拒绝常亮时给出提示，AI 请求继续完成', async ({page}) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'wakeLock', {value: {
+        request: async () => { throw new DOMException('Denied', 'NotAllowedError'); },
+    }}));
+    await openAi(page);
+    const settings = page.getByRole('button', {name: '设置', exact: true});
+    await settings.click();
+    await page.getByRole('checkbox', {name: 'AI 任务运行时保持屏幕常亮'}).check();
+    await page.getByRole('button', {name: 'AI 助手', exact: true}).click();
+    await sendPrompt(page, '继续任务');
+    await expectRequestCount(page, 1);
+    await settings.click();
+    const hint = page.getByText('本次屏幕常亮未生效或已被系统解除。', {exact: true});
+    await expect(hint).toBeVisible();
+    await complete(page, 0, {output: [assistantMessage('完成')]});
+    await expect(hint).toBeHidden();
+});

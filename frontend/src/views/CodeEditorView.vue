@@ -622,6 +622,13 @@
               <input v-model="settings.ai.autoSaveSessions" type="checkbox" />
               <span>{{ tr('settings.aiAutoSaveSessions') }}</span>
             </label>
+            <label class="setting-row checkbox-row">
+              <input v-model="settings.ai.keepScreenAwake" type="checkbox" :disabled="!screenWakeLockSupported" />
+              <span>{{ tr('settings.aiKeepScreenAwake') }}</span>
+            </label>
+            <small v-if="!screenWakeLockSupported || screenWakeLockInterrupted" class="setting-hint">
+              {{ tr(screenWakeLockSupported ? 'settings.aiWakeLockInterrupted' : 'settings.aiWakeLockUnsupported') }}
+            </small>
             <small class="setting-hint">{{ tr('settings.aiHint') }}</small>
           </section>
           <section class="setting-row keybinding-card">
@@ -1193,7 +1200,7 @@ const LEGACY_AI_COMPLETE_SHORTCUT = "Ctrl+Shift+Enter";
 const LEGACY_FOLD_ALL_SHORTCUT = "Ctrl+K Ctrl+0";
 const LEGACY_UNFOLD_ALL_SHORTCUT = "Ctrl+K Ctrl+J";
 const vscodeShortcuts = { save: "Ctrl+S", format: "Shift+Alt+F", commandPalette: "Ctrl+P", search: "Ctrl+Shift+F", findReferences: "Shift+F12", preview: "Ctrl+Shift+V", toggleSidebar: "Ctrl+B", fold: "Ctrl+Shift+[", unfold: "Ctrl+Shift+]", foldAll: "Ctrl+Alt+[", unfoldAll: "Ctrl+Alt+]", aiComplete: "Ctrl+Alt+Enter" };
-const defaultAiSettings = { apiKey: "", baseUrl: "https://api.openai.com/v1", npmRegistryUrl: "", completionModel: "gpt-5.4-mini", imageModel: "gpt-image-1", reviewModel: "", agentModels: "gpt-5.5,gpt-5.4-mini", globalPrompt: "", reasoningEffort: "default", autoSaveSessions: false };
+const defaultAiSettings = { apiKey: "", baseUrl: "https://api.openai.com/v1", npmRegistryUrl: "", completionModel: "gpt-5.4-mini", imageModel: "gpt-image-1", reviewModel: "", agentModels: "gpt-5.5,gpt-5.4-mini", globalPrompt: "", reasoningEffort: "default", autoSaveSessions: false, keepScreenAwake: false };
 const defaultBackendSettings = { enabled: false, baseUrl: getCurrentBackendBaseUrl() };
 const DEFAULT_SSH_WHITELIST_TEMPLATE = COMMAND_WHITELIST_TEMPLATES.sh;
 const defaultSshSettings = { securityKey: "", terminalTheme: "dark", whitelistTemplate: DEFAULT_SSH_WHITELIST_TEMPLATE, connections: [] };
@@ -1493,6 +1500,40 @@ const aiSessions = reactive([]);
 const aiSessionDraft = reactive(createAiSessionDraft());
 const activeAiSessionId = ref("");
 const activeAiSession = computed(() => aiSessions.find((session) => session.id === activeAiSessionId.value) || null);
+const screenWakeLockSupported = typeof navigator.wakeLock?.request === "function";
+const editorVisible = ref(document.visibilityState === "visible");
+const screenWakeLockInterrupted = ref(false);
+
+function updateEditorVisibility() {
+  editorVisible.value = document.visibilityState === "visible";
+}
+
+const shouldKeepScreenAwake = computed(() => screenWakeLockSupported && settings.ai.keepScreenAwake && editorVisible.value &&
+  Boolean(aiSessionDraft.agent.submission || aiSessions.some(session => session.agent.task || session.agent.submission)));
+
+watch(shouldKeepScreenAwake, async (needed, _, onCleanup) => {
+  screenWakeLockInterrupted.value = false;
+  if (!needed) return;
+  let cancelled = false;
+  let lock;
+  const release = () => lock?.release().catch(error => console.warn("Failed to release screen wake lock", error));
+  onCleanup(() => {
+    cancelled = true;
+    void release();
+  });
+  try {
+    lock = await navigator.wakeLock.request("screen");
+    // 授权返回时任务可能已结束，或页面已切到后台。
+    if (cancelled) return void release();
+    screenWakeLockInterrupted.value = lock.released;
+    lock.addEventListener("release", () => {
+      if (!cancelled) screenWakeLockInterrupted.value = true;
+    }, { once: true });
+  } catch {
+    if (!cancelled) screenWakeLockInterrupted.value = true;
+  }
+});
+
 const aiInteractionRequests = new Map();
 const aiMessages = computed(() => activeAiSession.value?.messages || []);
 const aiAttachments = computed(() => activeAiSession.value?.pendingAttachments || aiSessionDraft.pendingAttachments);
@@ -1674,6 +1715,8 @@ watch(settings, () => {
 persistSettings();
 
 onMounted(async () => {
+  document.addEventListener("visibilitychange", updateEditorVisibility);
+  updateEditorVisibility();
   document.documentElement.lang = getCurrentLocale();
   const pageTitle = document.title;
   const pageDescription = document.querySelector('meta[name="description"]')?.content || pageTitle;
@@ -1738,6 +1781,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  document.removeEventListener("visibilitychange", updateEditorVisibility);
   resetGitPanel();
   localExecutor.dispose();
   disableEditorPwa?.();
@@ -8281,6 +8325,7 @@ function normalizeSettings(value = {}) {
   savedSettings.maxMemoryWriteBytes = normalizeMemoryLimit(savedSettings.maxMemoryWriteBytes, DEFAULT_MAX_MEMORY_WRITE_BYTES);
   if (!aiReasoningEfforts.includes(ai.reasoningEffort)) ai.reasoningEffort = defaultAiSettings.reasoningEffort;
   ai.autoSaveSessions = Boolean(ai.autoSaveSessions);
+  ai.keepScreenAwake = ai.keepScreenAwake === true;
   ai.reviewModel = String(ai.reviewModel || "").trim();
   ai.npmRegistryUrl = String(ai.npmRegistryUrl || "").trim().replace(/\/+$/, "");
   ai.globalPrompt = String(ai.globalPrompt || "").slice(0, AI_GLOBAL_PROMPT_MAX_CHARS);

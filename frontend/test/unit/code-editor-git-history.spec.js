@@ -3,8 +3,9 @@ import {execFileSync} from 'node:child_process';
 import {mkdir, mkdtemp, readdir, readFile, rm, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {gitHttpFixture, ssh, url} from '../git-http-fixture.js';
 
-async function repositoryFixture({stagedDeletion = false, repositoryAuthor = {}, autoCrlf = true} = {}) {
+async function repositoryFixture({stagedDeletion = false, repositoryAuthor = {}, autoCrlf = true, remote = false, clean = false} = {}) {
     const dir = await mkdtemp(join(tmpdir(), 'gtools-history-'));
     const git = (...args) => execFileSync('git', ['-C', dir, '-c', 'user.name=Example', '-c', 'user.email=example@test.invalid',
         '-c', 'commit.gpgSign=false', ...args], {stdio: 'pipe'});
@@ -26,22 +27,31 @@ async function repositoryFixture({stagedDeletion = false, repositoryAuthor = {},
         await writeFile(join(dir, 'new.txt'), 'Only in the second commit');
         git('add', '.');
         git('commit', '-m', 'Second version');
-        await writeFile(join(dir, 'settings.ini'), 'indexVersion');
-        await writeFile(join(dir, 'staged-only.txt'), 'already staged');
-        git('add', 'settings.ini', 'staged-only.txt');
+        if (!clean) {
+            await writeFile(join(dir, 'settings.ini'), 'indexVersion');
+            await writeFile(join(dir, 'staged-only.txt'), 'already staged');
+            git('add', 'settings.ini', 'staged-only.txt');
+        }
         if (stagedDeletion) git('rm', '--cached', 'missing.txt');
         if (autoCrlf) git('config', 'core.autocrlf', 'true');
         if (repositoryAuthor.name) git('config', 'user.name', repositoryAuthor.name);
         if (repositoryAuthor.email) git('config', 'user.email', repositoryAuthor.email);
+        if (remote) {
+            git('remote', 'add', 'origin', ssh);
+            git('config', 'branch.main.remote', 'origin');
+            git('config', 'branch.main.merge', 'refs/heads/first');
+        }
         git('gc');
         const files = {};
         for (const name of ['.git/HEAD', '.git/index', '.git/config', '.git/packed-refs', ...(await readdir(join(dir, '.git/objects/pack')))
             .map(file => '.git/objects/pack/' + file)]) {
             files[name] = (await readFile(join(dir, name))).toString('base64');
         }
-        for (const name of ['.gitignore', 'docs/guide.md', 'new.txt', 'staged-only.txt']) {
+        const working = clean ? ['settings.ini', 'missing.txt', 'eol.txt'] : ['staged-only.txt'];
+        for (const name of ['.gitignore', 'docs/guide.md', 'new.txt', ...working]) {
             files[name] = (await readFile(join(dir, name))).toString('base64');
         }
+        if (clean) return files;
         for (const [name, data] of Object.entries({'settings.ini':'diskVersion', 'eol.txt':'a\r\nb\r\n', 'scratch.txt':'untracked text',
             'ignored/cache.txt':'ignored', 'notes.tmp':'ignored'})) {
             files[name] = Buffer.from(data).toString('base64');
@@ -247,6 +257,276 @@ test('上区比较暂存区和磁盘，下区浏览本地和远程分支而不�
     await working.locator('summary').click();
     await expect(working.locator('.git-unavailable-row').filter({hasText:'settings.ini'})).toContainText('无法读取');
     await expect(working).not.toContainText('已删除');
+});
+
+test('切换已有本地分支时同步文件、历史和上游，保护未保存草稿', async ({page}) => {
+    await page.goto('/codeEditor');
+    const files = await repositoryFixture({clean: true, remote: true, autoCrlf: false});
+    await seedRepository(page, files);
+    await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+    await page.getByRole('navigation', {name: '文件'}).getByRole('button', {name: /settings\.ini/}).click();
+    const content = page.locator('.monaco-host.visible .view-lines');
+    await expect(content).toContainText('secondVersion');
+    await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+    const panel = page.locator('#git-panel');
+    const branches = panel.getByRole('region', {name: '分支', exact: true});
+    await expect(branches.getByRole('button', {name: /^切换到 /})).toHaveCount(1);
+    await expect(panel.locator('[data-git-action="unpushed"]')).toContainText('↑1 ↓0');
+    await branches.getByRole('button', {name: '切换到 feature/first'}).click();
+    await expect(branches.getByTitle('refs/heads/feature/first')).toContainText('当前');
+    await expect(branches.getByRole('button', {name: /Second version/})).toHaveCount(0);
+    await expect(branches.getByRole('button', {name: /First version/})).toBeVisible();
+    await expect(panel.locator('.git-remote-details summary')).toContainText('origin / feature/first');
+    await expect(content).toContainText('firstVersion');
+    expect(await readWorkingFile(page, 'old.txt')).toBe('Only in the first commit');
+    expect(await page.evaluate(async () => Array.fromAsync((await navigator.storage.getDirectory()).keys()))).not.toContain('new.txt');
+    await withNativeGit(page, (git, metadata) => {
+        expect(git('symbolic-ref', 'HEAD').trim()).toBe('refs/heads/feature/first');
+        expect(git('diff', '--cached', '--name-only')).toBe('');
+        expect(metadata['.git/config']).toBe(files['.git/config']);
+    });
+    await page.evaluate(() => window.monaco.editor.getModels().find(model => model.getValue() === 'firstVersion').setValue('draft'));
+    await branches.getByRole('button', {name: '切换到 main'}).click();
+    await expect(panel.getByRole('alert')).toContainText('未保存');
+    await expect(content).toContainText('draft');
+    expect(await readWorkingFile(page, 'settings.ini')).toBe('firstVersion');
+    await expect(branches.getByTitle('refs/heads/feature/first')).toContainText('当前');
+});
+
+test('切换分支持有工作区写锁时，资源管理器不能立即删除子文件', async ({page}) => {
+    await page.goto('/codeEditor');
+    await seedRepository(page, await repositoryFixture({clean: true, autoCrlf: false}));
+    await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+    const nav = activityBar(page);
+    await nav.getByRole('button', {name: 'Git', exact: true}).click();
+    // 暂停一次真实检出写入，保证删除操作发生在锁定工作区之后。
+    await page.evaluate(() => {
+        const createWritable = FileSystemFileHandle.prototype.createWritable;
+        FileSystemFileHandle.prototype.createWritable = async function (...args) {
+            if (this.name === 'settings.ini') {
+                FileSystemFileHandle.prototype.createWritable = createWritable;
+                await new Promise(resolve => { window.resumeGitCheckout = resolve; });
+            }
+            return createWritable.apply(this, args);
+        };
+    });
+    await page.getByRole('button', {name: '切换到 feature/first'}).click();
+    await page.waitForFunction(() => Boolean(window.resumeGitCheckout));
+    try {
+        await nav.getByRole('button', {name: '资源管理器', exact: true}).click();
+        await page.locator('.file-tree').getByTitle('missing.txt', {exact: true}).click({button: 'right'});
+        await page.getByRole('menu', {name: '文件树菜单'}).getByRole('menuitem', {name: '删除', exact: true}).click();
+        const dialog = page.getByRole('dialog');
+        await dialog.getByRole('button', {name: '删除', exact: true}).click();
+        await expect(dialog).toContainText(/删除失败.*missing\.txt/);
+        await page.keyboard.press('Escape');
+        expect(await readWorkingFile(page, 'missing.txt')).toBe('missing on disk');
+    } finally {
+        await page.evaluate(() => window.resumeGitCheckout());
+    }
+    await nav.getByRole('button', {name: 'Git', exact: true}).click();
+    await expect(page.getByTitle('refs/heads/feature/first')).toContainText('当前');
+});
+
+test('远程状态读取期间完成本地提交，未推送数量和同步按钮跟随新提交', async ({page}) => {
+    await page.goto('/codeEditor');
+    const files = await repositoryFixture({remote: true, repositoryAuthor: {name: 'Example', email: 'example@test.invalid'}});
+    await seedRepository(page, files);
+    await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+    // 只阻塞第一份远程配置快照，工作区扫描和本地提交仍可独立完成。
+    await page.evaluate(config => {
+        const digest = SubtleCrypto.prototype.digest;
+        SubtleCrypto.prototype.digest = async function (algorithm, bytes) {
+            if (algorithm === 'SHA-256' && new TextDecoder().decode(bytes) === config) {
+                SubtleCrypto.prototype.digest = digest;
+                await new Promise(resolve => { window.resumeRemoteStatus = resolve; });
+            }
+            return digest.call(this, algorithm, bytes);
+        };
+    }, Buffer.from(files['.git/config'], 'base64').toString());
+    await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+    await page.waitForFunction(() => Boolean(window.resumeRemoteStatus));
+    const panel = page.locator('#git-panel');
+    await panel.getByRole('textbox', {name: '提交说明'}).fill('Commit during remote scan');
+    await panel.getByRole('button', {name: '提交到 main', exact: true}).click();
+    await expect(panel.getByText('没有已暂存的更改')).toBeVisible();
+    await expect(panel.getByRole('button', {name: '刷新 Git 状态'})).toBeEnabled();
+    await page.evaluate(() => window.resumeRemoteStatus());
+    await expect(panel.locator('[data-git-action="unpushed"]')).toContainText('↑2 ↓0');
+    await expect(panel.locator('[data-git-action="push"]')).toBeEnabled();
+});
+
+test('浏览未推送差异，创建分支不切换，自动转换 SSH 地址且认证失败时留在 Git 面板', async ({page}) => {
+    await page.goto('/codeEditor');
+    const files = await repositoryFixture({remote: true});
+    await seedRepository(page, files);
+    await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+    await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+    const panel = page.locator('#git-panel');
+    const unpushed = panel.locator('[data-git-action="unpushed"]');
+    await expect(unpushed).toContainText('↑1 ↓0');
+    await unpushed.click();
+    await expect(unpushed).toHaveAttribute('aria-pressed', 'true');
+    const branches = panel.getByRole('region', {name: '分支', exact: true});
+    await expect(branches.getByRole('button', {name: /First version/})).toHaveCount(0);
+    await expect(branches.getByRole('button', {name: /Second version/})).toBeVisible();
+    await branches.getByTitle('settings.ini', {exact: true}).click();
+    await expect(page.locator('.original .view-lines')).toContainText('firstVersion');
+    await expect(page.locator('.modified .view-lines')).toContainText('secondVersion');
+    await panel.locator('[data-git-action="createBranch"]').click();
+    const prompt = page.getByRole('dialog');
+    await prompt.getByRole('textbox').fill('feature/copy');
+    await prompt.getByRole('textbox').press('Enter');
+    await expect(branches.getByTitle('refs/heads/feature/copy', {exact: true})).toBeVisible();
+    await expect(branches.getByTitle('refs/heads/main', {exact: true})).toContainText('当前');
+    const details = panel.locator('.git-remote-details');
+    await details.locator('summary').click();
+    await expect(details).toContainText(ssh);
+    await expect(details).toContainText('上游分支 · origin/first');
+    await expect(details.locator('input')).toHaveCount(0);
+    await expect(panel.getByRole('button', {name: 'Git 凭据'})).toHaveCount(0);
+    await page.route(url + '/**', route => route.fulfill({status: 403, body: 'Forbidden'}));
+    const request = page.waitForRequest(req => req.url().startsWith(url + '/info/refs?'));
+    await panel.locator('[data-git-action="fetch"]').click();
+    await request;
+    await expect(panel.getByRole('alert')).toContainText('HTTP 403');
+    await expect(prompt).not.toBeVisible();
+    await expect(panel).toBeVisible();
+    await withNativeGit(page, (git, metadata) => {
+        expect(metadata['.git/config']).toBe(files['.git/config']);
+        expect(git('rev-parse', 'feature/copy')).toBe(git('rev-parse', 'main'));
+        expect(git('symbolic-ref', 'HEAD').trim()).toBe('refs/heads/main');
+    });
+});
+
+test('拉取同步已打开的文件和磁盘比较标签，未保存草稿阻止后续拉取', async ({page}) => {
+    const dir = await mkdtemp(join(tmpdir(), 'gtools-browser-pull-'));
+    try {
+        const remote = await gitHttpFixture(dir);
+        const oid = await remote.advance();
+        await page.goto('/codeEditor');
+        await expect(page.locator('.monaco-host .monaco-editor').first()).toBeAttached({timeout: 15000});
+        await seedRepository(page, remote.files);
+        await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+        await page.getByRole('navigation', {name: '文件'}).getByRole('button', {name: /a\.txt/}).click();
+        const content = page.locator('.monaco-host.visible .view-lines');
+        await expect(content).toContainText('base');
+        let requests = 0;
+        await page.route(url + '/**', async route => {
+            const request = route.request();
+            const response = await remote.fetch(new Request(request.url(), {
+                method: request.method(), headers: request.headers(), body: request.postDataBuffer(),
+            }));
+            requests++;
+            await route.fulfill({headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer())});
+        });
+        await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+        // 未配置上游时仍按当前分支推送，只确认目标，不提供修改本地配置的选项。
+        await page.locator('#git-panel [data-git-action="push"]').click();
+        const dialog = page.getByRole('dialog');
+        await expect(dialog).toContainText('远程分支 main');
+        await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+        await dialog.getByRole('button', {name: '取消'}).click();
+        expect(requests).toBe(0);
+        const branches = page.getByRole('region', {name: '分支', exact: true});
+        await fileAction(branches, 'a.txt', '与磁盘文件比较');
+        const diskComparison = page.getByRole('tabpanel').locator('.modified .view-lines');
+        await expect(diskComparison).toContainText('base');
+        const pull = page.locator('#git-panel [data-git-action="pull"]');
+        await pull.click();
+        await expect(diskComparison).toContainText('remote');
+        await page.locator('.tab[title="a.txt"]').click();
+        await expect(content).toContainText('remote');
+        expect(await readWorkingFile(page, 'a.txt')).toBe('remote');
+        expect(await readWorkingFile(page, 'added.txt')).toBe('new');
+        await withNativeGit(page, git => {
+            expect(git('rev-parse', 'HEAD').trim()).toBe(oid);
+            expect(git('diff', '--cached', '--name-only')).toBe('');
+        });
+        const count = requests;
+        await page.evaluate(() => window.monaco.editor.getModels().find(model => model.getValue() === 'remote').setValue('draft'));
+        await pull.click();
+        await expect(page.locator('#git-panel').getByRole('alert')).toContainText('未保存');
+        await expect(content).toContainText('draft');
+        expect(await readWorkingFile(page, 'a.txt')).toBe('remote');
+        expect(requests).toBe(count);
+    } finally {
+        await rm(dir, {recursive: true, force: true});
+    }
+});
+
+test('启用跨域转发时，仅推送确认框隐藏代理信息', async ({page}) => {
+    const proxy = 'https://proxy.example';
+    await page.addInitScript(baseUrl => localStorage.setItem('browser-code-editor-settings', JSON.stringify({
+        backend: {enabled: true, baseUrl},
+        git: {credentials: [{host: 'git.example', token: 'test-token'}]},
+    })), proxy);
+    await page.route(proxy + '/**', route => route.abort());
+    await page.goto('/codeEditor');
+    await seedRepository(page, await repositoryFixture({remote: true, clean: true}));
+    await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+    await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+    const dialog = page.getByRole('dialog');
+    for (const action of ['push', 'fetch', 'pull']) {
+        await page.locator(`#git-panel [data-git-action="${action}"]`).click();
+        await expect(dialog).toContainText('origin · ' + url);
+        if (action === 'push') await expect(dialog).not.toContainText(/经后端转发|proxy\.example/);
+        else await expect(dialog).toContainText('经后端转发 · ' + proxy);
+        await dialog.getByRole('button', {name: '取消'}).click();
+    }
+});
+
+test('从上游获取并向 fork 推送时，确认框和实际推送使用相同的仓库与分支', async ({page}) => {
+    const dir = await mkdtemp(join(tmpdir(), 'gtools-browser-push-'));
+    try {
+        const remote = await gitHttpFixture(dir);
+        remote.git('branch', '-m', 'seed');
+        const upstream = 'https://upstream.example/team/project.git';
+        const config = Buffer.from(remote.files['.git/config'], 'base64').toString().replace(ssh, upstream) + [
+            '[remote "fork"]', '    url = ' + ssh,
+            '[branch "main"]', '    remote = origin', '    merge = refs/heads/trunk', '    pushRemote = fork', '',
+        ].join('\n');
+        remote.files['.git/config'] = Buffer.from(config).toString('base64');
+        await page.goto('/codeEditor');
+        await seedRepository(page, remote.files);
+        await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
+        const targets = [];
+        await page.route('https://**.example/**', async route => {
+            const request = route.request();
+            targets.push(request.url());
+            if (!request.url().startsWith(url + '/')) return route.abort();
+            const response = await remote.fetch(new Request(request.url(), {
+                method: request.method(), headers: request.headers(), body: request.postDataBuffer(),
+            }));
+            await route.fulfill({headers: Object.fromEntries(response.headers), body: Buffer.from(await response.arrayBuffer())});
+        });
+        await activityBar(page).getByRole('button', {name: 'Git', exact: true}).click();
+        const panel = page.locator('#git-panel');
+        const details = panel.locator('.git-remote-details');
+        await expect(details.locator('summary')).toContainText('origin / trunk');
+        await details.locator('summary').click();
+        await expect(details).toContainText('fork/main');
+        const push = panel.locator('[data-git-action="push"]');
+        await push.click();
+        const dialog = page.getByRole('dialog');
+        await expect(dialog).toContainText('远程分支 main');
+        await expect(dialog).toContainText('fork · ' + url);
+        await expect(dialog).not.toContainText(/浏览器直连|经后端转发/);
+        expect(targets).toEqual([]);
+        await dialog.getByRole('button', {name: '推送', exact: true}).click();
+        await expect(push).toBeEnabled({timeout: 10000});
+        expect(targets).toContain(url + '/git-receive-pack');
+        expect(targets.every(target => target.startsWith(url + '/'))).toBe(true);
+        expect(remote.git('rev-parse', 'main')).toBe(remote.base);
+        await expect(details).toContainText('fork/main');
+        await details.locator('select').selectOption('origin');
+        await push.click();
+        await expect(dialog).toContainText('远程分支 trunk');
+        await expect(dialog).toContainText('origin · ' + upstream);
+        await dialog.getByRole('button', {name: '取消'}).click();
+    } finally {
+        await rm(dir, {recursive: true, force: true});
+    }
 });
 
 async function statusSnapshots() {

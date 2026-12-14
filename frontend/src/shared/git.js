@@ -1,8 +1,10 @@
 import {Buffer} from 'buffer';
-import {commit, currentBranch, getConfig, hashBlob, isIgnored, listRefs, log, readBlob, resolveRef, TREE, updateIndex, walk} from 'isomorphic-git';
+import {commit, currentBranch, fetch as gitFetch, getConfig, getConfigAll, hashBlob, isDescendent, isIgnored, listRefs, listRemotes, log,
+    push as gitPush, readBlob, readCommit, resolveRef, TREE, updateIndex, walk} from 'isomorphic-git';
 import picomatch from 'picomatch/posix.js';
 import {FileNotDirectoryError} from './file-system/file-system-errors.js';
 import {getParentFilePath, normalizeFilePath} from './file-utils.js';
+import {gitHttpsUrl} from './git-remote.js';
 
 // Git metadata and working-tree ignore files are the only paths this adapter reads.
 function gitPath(path) {
@@ -176,14 +178,18 @@ function applyAttributes(tokens, values, macros, expanding = new Set()) {
     }
 }
 
-function worktreeAttributes(disk, index, readBlob, ignoreCase, signal) {
+function worktreeAttributes(disk, index, readBlob, ignoreCase, signal, fromIndex = false) {
     const cache = new Map();
     async function readRules(path) {
         let blob;
-        try {
-            blob = await disk.readBlob(path, {signal});
-        } catch (error) {
-            if (error.code !== 'FILE_NOT_FOUND') throw error;
+        if (!fromIndex || path === '.git/info/attributes') {
+            try {
+                blob = await disk.readBlob(path, {signal});
+            } catch (error) {
+                if (error.code !== 'FILE_NOT_FOUND') throw error;
+            }
+        }
+        if (!blob) {
             const entry = index.get(path);
             if (!entry || ![0o100644, 0o100755].includes(entry.mode)) return [];
             blob = await readBlob(entry.oid, path);
@@ -522,13 +528,21 @@ async function optionalStat(disk, path) {
     }
 }
 
+function validRefName(name) {
+    return Boolean(name && !/[\x00-\x20\x7f~^:?*\[\\]/.test(name) &&
+        !name.includes('..') && normalizeFilePath(name) === name && !name.includes('@{') && !name.endsWith('.') &&
+        !name.split('/').some(part => part.startsWith('.') || part.endsWith('.lock')));
+}
+
+function checkBranch(name) {
+    if (!validRefName(name) || name.startsWith('-') || name === 'HEAD') throw gitWriteError('invalidBranch');
+}
+
 async function writeRestriction(options, disk, state) {
     if (state.writeIssue) return state.writeIssue;
     const ref = state.head.ref;
     if (ref !== 'HEAD') {
-        if (!ref.startsWith('refs/heads/') || normalizeFilePath(ref) !== ref || ref.includes('..') || ref.includes('@{') ||
-            /[\x00-\x20\x7f~^:?*\[\\]/.test(ref) || ref.endsWith('.') ||
-            ref.split('/').some(part => part.startsWith('.') || part.endsWith('.lock'))) return 'repoReadOnly';
+        if (!ref.startsWith('refs/heads/') || !validRefName(ref)) return 'repoReadOnly';
         const path = '.git/' + ref;
         if (await optionalStat(disk, path) && !/^[\da-f]{40}$/.test((await disk.readText(path)).trim())) return 'repoReadOnly';
     }
@@ -552,13 +566,14 @@ async function readGitState(options, disk, signal) {
     return state;
 }
 
-async function ensureGitDirectory(disk, path) {
-    if (await optionalStat(disk, path)) return;
+async function ensureGitDirectory(disk, path, created) {
+    if (!path || await optionalStat(disk, path)) return;
     // Request creation only for missing directories. Browsers can grant access
     // to an existing .git while disallowing creation of .git itself.
     if (path === '.git') throw gitWriteError('stateChanged');
-    await ensureGitDirectory(disk, getParentFilePath(path));
+    await ensureGitDirectory(disk, getParentFilePath(path), created);
     await disk.createDirectory(path);
+    created?.push(path);
 }
 
 async function writeGitFile(disk, path, data, expectedVersion) {
@@ -567,7 +582,7 @@ async function writeGitFile(disk, path, data, expectedVersion) {
     } catch (error) {
         // getFileHandle(create:true) may have created an empty file before the
         // writable stream failed. An empty loose object or ref would shadow Git data.
-        if (expectedVersion === null && error.code !== 'FILE_CONFLICT') {
+        if (expectedVersion === null && !error.writeCommitted && error.code !== 'FILE_CONFLICT') {
             const entry = await optionalStat(disk, path);
             if (entry?.kind === 'file' && entry.size === 0) await disk.remove(path, {kind: 'file', expectedVersion: entry.version});
         }
@@ -575,7 +590,13 @@ async function writeGitFile(disk, path, data, expectedVersion) {
     }
 }
 
-async function withGitLocks(disk, targets, action) {
+function withGitLocks(disk, targets, action) {
+    // Web Locks 串行化同源标签页的写入，磁盘锁文件同时与原生 Git 协调。
+    const edit = () => withGitLockFiles(disk, targets, action);
+    return globalThis.navigator?.locks ? navigator.locks.request('gtools-git-write', edit) : edit();
+}
+
+async function withGitLockFiles(disk, targets, action) {
     const owner = crypto.randomUUID();
     const locks = [];
     let published = false;
@@ -670,13 +691,13 @@ async function checkNestedRepository(disk, path) {
     }
 }
 
-async function checkoutBlob(options, disk, readObject, index, path) {
+async function checkoutBlob(options, disk, readObject, index, path, fromIndex = false) {
     const entry = index.get(path);
     const [blob, caseSetting, autoSetting, coreEol] = await Promise.all([
         readObject(entry.oid, path), ...['core.ignorecase', 'core.autocrlf', 'core.eol'].map(path => getConfig({...options, path})),
     ]);
-    // 按路径执行 git restore 时使用当前工作区的属性，磁盘缺少属性文件时才读取索引。
-    const attrs = await worktreeAttributes(disk, index, readObject, /^(true|on|yes|1)$/i.test(caseSetting))(path);
+    // 单文件恢复优先使用当前工作区属性，快进检出则需要使用目标提交内的属性。
+    const attrs = await worktreeAttributes(disk, index, readObject, /^(true|on|yes|1)$/i.test(caseSetting), undefined, fromIndex)(path);
     const bytes = new Uint8Array(await blob.arrayBuffer());
     if (needsContentFilter(attrs, bytes) || (attrs.ident && Buffer.from(bytes.buffer).includes('$Id$'))) throw gitWriteError('contentFilter');
     if (attrs.text === false || attrs.eol === 'lf' || !bytes.includes(10)) return blob;
@@ -691,7 +712,7 @@ async function checkoutBlob(options, disk, readObject, index, path) {
         else if (autoCrlf === 'input' || (!attrs.text && autoSetting != null)) eol = 'lf';
         else if (attrs.text && ['lf', 'crlf'].includes(coreEol)) eol = coreEol;
         // 网页读不到本机的全局 Git 配置。优先用索引记录的工作区字节数判断原有行尾。
-        else if (entry.size === bytes.length) eol = 'lf';
+        else if (fromIndex || entry.size === bytes.length) eol = 'lf';
         else if (entry.size === bytes.length + stats.lf) eol = 'crlf';
         else {
             const current = textStats(new Uint8Array(await (await disk.readBlob(path)).arrayBuffer()));
@@ -709,6 +730,353 @@ async function checkoutBlob(options, disk, readObject, index, path) {
         expanded[offset++] = bytes[i];
     }
     return new Blob([expanded]);
+}
+
+// 展示和传输都不复用仓库中保存的 HTTP 凭据。SSH 用户名是地址的一部分。
+function remoteUrl(raw) {
+    if (!raw) return '';
+    if (/^[\w+.-]+:\/\//.test(raw)) {
+        try {
+            const url = new URL(raw);
+            if (url.protocol !== 'ssh:') url.username = '';
+            url.password = url.search = url.hash = '';
+            return url.href;
+        } catch {
+            return '';
+        }
+    }
+    return raw.split(/[?#]/)[0].replace(/^[^/]*:[^/]*@/, '');
+}
+
+// 读取同一份配置快照，操作前核对摘要，避免使用已被外部修改的同步目标。
+async function configSnapshot(options, disk) {
+    const entry = await optionalStat(disk, '.git/config');
+    const bytes = entry ? new Uint8Array(await (await disk.readBlob('.git/config')).arrayBuffer()) : new Uint8Array();
+    const version = Buffer.from(await crypto.subtle.digest('SHA-256', bytes)).toString('hex');
+    let text;
+    try {
+        // listRemotes 区分节名大小写，仅在读取时统一节名，保留远程名称的大小写。
+        text = indexPathDecoder.decode(bytes).replace(/^\ufeff/, '').replace(/^[ \t]*\[remote(?=[ \t]+")/gim, '[remote');
+    } catch {
+        throw gitWriteError('configUnreadable');
+    }
+    const fs = options.fs.promises;
+    const config = {...options, fs: {promises: {...fs,
+        readFile: async (path, opts) => gitPath(path) === '.git/config' ? text : fs.readFile(path, opts),
+    }}};
+    const names = new Set((await listRemotes(config)).map(item => item.remote).filter(Boolean));
+    const remotes = await Promise.all([...names].map(async name => {
+        const [urls, pushUrls] = await Promise.all(['url', 'pushurl'].map(async key => {
+            const values = await getConfigAll({...config, path: 'remote.' + name + '.' + key});
+            // Git 的空值会清空之前积累的地址。
+            return values.slice(values.lastIndexOf('') + 1);
+        }));
+        const remote = {name, url: remoteUrl(urls[0]), pushurl: remoteUrl(pushUrls[0])};
+        // 获取只用第一个地址。推送要么明确指向一个地址，要么停止，不能误发或只更新部分仓库。
+        if ((pushUrls.length || urls.length) > 1) remote.pushIssue = 'multiplePushUrls';
+        else if (!gitHttpsUrl(pushUrls.length ? remote.pushurl : remote.url)) remote.pushIssue = 'invalidRemote';
+        return remote;
+    }));
+    return {config, version, remotes};
+}
+
+async function compareBranches(options, disk, local, remote, signal) {
+    const shallow = await optionalStat(disk, '.git/shallow') ? new Set((await disk.readText('.git/shallow')).trim().split('\n')) : new Set();
+    const graph = new Map();
+    const pending = new Set([local, remote]);
+    let reachedRoot = false;
+    // 两侧一起向父提交推进。只要没有路径走到根，剩下唯一的节点必然是两侧所有路径的共同祖先。
+    // 在这个边界停止，即使中间有合并提交也无需读取更早的共享历史。
+    while (pending.size && (pending.size > 1 || reachedRoot)) {
+        signal?.throwIfAborted();
+        const [oid] = pending;
+        pending.delete(oid);
+        const entry = await readCommit({...options, oid});
+        const parents = shallow.has(oid) ? [] : entry.commit.parent;
+        graph.set(oid, {entry, parents});
+        if (!parents.length) reachedRoot = true;
+        for (const parent of parents) if (!graph.has(parent)) pending.add(parent);
+    }
+    // 边界本身也应当可读，防止缺失对象被误报为已同步。
+    for (const oid of pending) await readCommit({...options, oid});
+    function reachable(start) {
+        const seen = new Set();
+        const queue = [start];
+        for (const oid of queue) {
+            const node = graph.get(oid);
+            if (!node || seen.has(oid)) continue;
+            seen.add(oid);
+            queue.push(...node.parents);
+        }
+        return seen;
+    }
+    const ours = reachable(local);
+    const theirs = reachable(remote);
+    const unpushed = [...ours].filter(oid => !theirs.has(oid)).map(oid => graph.get(oid).entry);
+    const behind = [...theirs].filter(oid => !ours.has(oid)).length;
+    return {ahead: unpushed.length, behind, unpushed};
+}
+
+async function remoteStatus(options, disk, {remote: selectedRemote, branch, signal} = {}) {
+    const [head, snapshot] = await Promise.all([repositoryHead(options, disk, signal), configSnapshot(options, disk)]);
+    const {config, version: configVersion, remotes} = snapshot;
+    const local = head.ref.startsWith('refs/heads/') ? head.ref.slice(11) : '';
+    const [upstreamRemote, merge, branchPush, defaultPush] = local ? await Promise.all([
+        'branch.' + local + '.remote', 'branch.' + local + '.merge', 'branch.' + local + '.pushRemote', 'remote.pushDefault',
+    ].map(path => getConfig({...config, path}))) : [];
+    const upstream = upstreamRemote && merge?.startsWith('refs/heads/') ? {remote: upstreamRemote, branch: merge.slice(11)} : null;
+    const names = remotes.map(item => item.name);
+    // 只有未指定上游时才选择默认仓库。已失效或指向本地的上游不能静默改用 origin。
+    const remote = selectedRemote || upstreamRemote || (names.includes('origin') ? 'origin' : names[0] || '');
+    branch ||= remote === upstream?.remote ? upstream.branch : local;
+    const pushRemote = selectedRemote || branchPush || defaultPush || remote;
+    const pushBranch = pushRemote === remote ? branch : local;
+    const destination = remotes.find(item => item.name === pushRemote);
+    const pushIssue = destination ? destination.pushIssue : 'invalidRemote';
+    const pushUrl = pushIssue ? '' : destination.pushurl || destination.url;
+    const prefix = 'refs/remotes/' + remote;
+    const branches = names.includes(remote) && validRefName(remote) ? (await listRefs({...options, filepath: 'refs/remotes'}))
+        .filter(name => name.startsWith(remote + '/') && name !== remote + '/HEAD' && validRefName(name))
+        .map(name => name.slice(remote.length + 1)) : [];
+    const trackingRef = branches.includes(branch) ? prefix + '/' + branch : '';
+    const status = {head, configVersion, upstream, remotes, selectedRemote, remote, branch, branches, trackingRef,
+        pushRemote, pushBranch, pushUrl, pushIssue, ahead: null, behind: null, unpushed: []};
+    if (!head.oid || !trackingRef) return status;
+    try {
+        const oid = await resolveRef({...options, ref: trackingRef});
+        return {...status, ...await compareBranches(options, disk, head.oid, oid, signal)};
+    } catch {
+        signal?.throwIfAborted();
+        // 跟踪引用所指的对象可能尚未下载，此时仍需保留远程列表和抓取入口。
+        return {...status, comparisonFailed: true};
+    }
+}
+
+async function createBranch(options, disk, name, oid) {
+    checkBranch(name);
+    const head = await repositoryHead(options, disk);
+    const issue = await writeRestriction(options, disk, {head});
+    if (issue) throw gitWriteError(issue);
+    oid ??= head.oid;
+    if (!/^[\da-f]{40}$/.test(oid)) throw gitWriteError('invalidBranch');
+    await readCommit({...options, oid});
+    const ref = 'refs/heads/' + name;
+    const path = '.git/' + ref;
+    await disk.checkAccess('.git', {writable: true, request: true});
+    return withGitLocks(disk, [path], async verify => {
+        const existing = await listRefs({...options, filepath: 'refs/heads'});
+        if (existing.includes(name) || head.ref === ref || await optionalStat(disk, path)) throw gitWriteError('branchExists');
+        if (existing.some(other => name.startsWith(other + '/') || other.startsWith(name + '/'))) throw gitWriteError('pathConflict');
+        await verify();
+        await writeGitFile(disk, path, oid + '\n', null);
+        return oid;
+    });
+}
+
+// 仅接受精确匹配的本地分支。松散引用优先于 packed-refs，不能跟随符号引用跳到其他分支。
+async function localBranchOid(disk, ref) {
+    const path = '.git/' + ref;
+    const entry = await optionalStat(disk, path);
+    let oid;
+    if (entry?.kind === 'file') {
+        oid = (await disk.readText(path)).trim();
+    } else if (!entry && await optionalStat(disk, '.git/packed-refs')) {
+        const packed = await disk.readText('.git/packed-refs');
+        oid = packed.split(/\r?\n/).find(line => line.slice(40) === ' ' + ref)?.slice(0, 40);
+    }
+    if (oid === undefined) throw gitWriteError('missingLocalBranch');
+    if (!/^[\da-f]{40}$/.test(oid)) throw gitWriteError('repoReadOnly');
+    return oid;
+}
+
+async function checkOtherWorktrees(disk, ref, signal) {
+    const directory = '.git/worktrees';
+    if (!await optionalStat(disk, directory)) return;
+    const worktrees = await disk.list(directory, {withMetadata: false, signal});
+    if (worktrees.length >= disk.policy.maxListEntries) throw gitWriteError('repoReadOnly');
+    for (const {path, name, kind} of worktrees) {
+        if (kind !== 'directory' || path !== directory + '/' + name) throw gitWriteError('repoReadOnly');
+        const head = (await disk.readText(path + '/HEAD', {signal})).trim();
+        if (head === 'ref: ' + ref) throw gitWriteError('branchInUse');
+        if (head.startsWith('ref: refs/heads/') && validRefName(head.slice(5))) continue;
+        if (!/^[\da-f]{40}$/.test(head)) throw gitWriteError('repoReadOnly');
+        // 变基或二分查找期间 HEAD 可能暂时分离，原分支仍由该工作树占用。
+        for (const marker of ['rebase-merge/head-name', 'rebase-apply/head-name', 'BISECT_START']) {
+            const file = path + '/' + marker;
+            if (!await optionalStat(disk, file)) continue;
+            const branch = (await disk.readText(file, {signal})).trim();
+            if (branch === ref || branch === ref.slice(11)) throw gitWriteError('branchInUse');
+        }
+    }
+}
+
+// FileSystemFileHandle 返回的 File 在原文件更新后可能失效，回滚前必须已读出原始字节。
+async function planWrite(disk, path, data) {
+    const entry = await optionalStat(disk, path);
+    if (entry && entry.kind !== 'file') throw Object.assign(gitWriteError('pathConflict'), {path});
+    const previous = entry ? new Uint8Array(await (await disk.readBlob(path)).arrayBuffer()) : null;
+    if (previous) disk.policy.assertMemoryWrite(path, previous.length);
+    if (data != null) disk.policy.assertMemoryWrite(path, data.size ?? data.byteLength ?? data.length);
+    return {path, data, previous, expectedVersion: entry?.version ?? null};
+}
+
+async function applyWrites(disk, writes, beforeWrite) {
+    const applied = [];
+    const created = [];
+    try {
+        for (const write of writes) {
+            const {path, data, expectedVersion} = write;
+            await ensureGitDirectory(disk, getParentFilePath(path), created);
+            await beforeWrite?.(write);
+            let version = null;
+            if (data == null) await disk.remove(path, {kind: 'file', expectedVersion});
+            else version = (await writeGitFile(disk, path, data, expectedVersion)).version;
+            applied.push({path, previous: write.previous, version});
+        }
+    } catch (cause) {
+        const failed = [];
+        const pending = writes[applied.length];
+        if (cause.writeCommitted && pending?.path === cause.path && pending?.data != null) {
+            // 浏览器已关闭写入流却没取到版本。只在同一份文件快照与本次写入完全一致时回滚。
+            const {path, data, previous} = pending;
+            try {
+                const {blob, version} = await disk.openRead(path);
+                const expected = new Blob([data]);
+                disk.policy.assertMemoryRead(path, expected.size);
+                if (version == null || blob?.size !== expected.size ||
+                    !Buffer.from(await blob.arrayBuffer()).equals(Buffer.from(await expected.arrayBuffer()))) {
+                    failed.push(path);
+                } else {
+                    applied.push({path, previous, version});
+                }
+            } catch {
+                failed.push(path);
+            }
+        }
+        // 仅恢复本次写入的版本，避免回滚时覆盖第三方刚保存的内容。
+        for (const {path, previous, version} of applied.reverse()) {
+            try {
+                if (previous) await writeGitFile(disk, path, previous, version);
+                else await disk.remove(path, {kind: 'file', expectedVersion: version});
+            } catch {
+                failed.push(path);
+            }
+        }
+        for (const path of created.reverse()) {
+            try {
+                await disk.remove(path, {kind: 'directory', recursive: false});
+            } catch {
+                failed.push(path);
+            }
+        }
+        if (failed.length) throw Object.assign(gitWriteError('rollbackFailed'), {cause, path: failed.join(', ')});
+        throw cause;
+    }
+}
+
+async function savePack(disk, path, data) {
+    const checksum = Buffer.from(await crypto.subtle.digest('SHA-1', data.subarray(0, -20)));
+    if (!checksum.equals(data.subarray(-20)) || (path.endsWith('.pack') && !path.endsWith(checksum.toString('hex') + '.pack'))) {
+        throw gitWriteError('stateChanged');
+    }
+    await ensureGitDirectory(disk, getParentFilePath(path));
+    if (!await optionalStat(disk, path)) await writeGitFile(disk, path, data, null);
+}
+
+// isomorphic-git 在下载完成前就写跟踪引用。先收集引用，包及索引全部写入、对象可读后再发布。
+async function transfer(options, disk, args, pushState) {
+    const {remote, branch, http, onAuth, onAuthFailure, onAuthSuccess, onProgress, signal} = args;
+    const phase = pushState ? 'push' : 'fetch';
+    signal?.throwIfAborted();
+    const snapshot = await configSnapshot(options, disk);
+    if (args.configVersion !== undefined && args.configVersion !== snapshot.version) throw gitWriteError('stateChanged');
+    const config = snapshot.remotes.find(item => item.name === remote);
+    if (!config || !validRefName(remote) || remote.includes('"')) throw gitWriteError('invalidRemote');
+    if (pushState && config.pushIssue) throw gitWriteError(config.pushIssue);
+    const sourceUrl = (pushState && config.pushurl) || config.url;
+    if (args.sourceUrl !== undefined && args.sourceUrl !== sourceUrl) throw gitWriteError('stateChanged');
+    const url = gitHttpsUrl(sourceUrl);
+    if (!url) throw gitWriteError('invalidRemote');
+    if (args.url && args.url !== url) throw gitWriteError('stateChanged');
+    const head = await repositoryHead(options, disk, signal);
+    const issue = await writeRestriction(options, disk, {head});
+    if (issue) throw gitWriteError(issue);
+    if (pushState) {
+        checkBranch(branch);
+        if (!head.oid || !head.ref.startsWith('refs/heads/') || head.ref !== pushState.head.ref || head.oid !== pushState.head.oid) {
+            throw gitWriteError('stateChanged');
+        }
+    }
+    await disk.checkAccess('.git', {writable: true, request: true});
+    const fs = options.fs.promises;
+    const prefix = 'refs/remotes/' + remote + '/';
+    const refs = new Map();
+    // 本次传输只接受选定 remote 的分支映射，不允许仓库配置额外指定代理、凭据或写入本地分支。
+    const configText = '[remote "' + remote + '"]\n\tfetch = +refs/heads/*:' + prefix + '*\n';
+    const network = {...options, http, url, remote, corsProxy: '', onAuth, onAuthFailure, onAuthSuccess, signal, cache: {},
+        onProgress: ({phase: gitPhase, loaded, total}) => onProgress?.({phase, gitPhase, done: loaded, total}),
+        fs: {promises: {...fs,
+            readFile: async (path, opts) => gitPath(path) === '.git/config' ? configText : fs.readFile(path, opts),
+            mkdir: async () => {},
+            unlink: async path => {
+                if (gitPath(path) !== '.git/shallow' || await optionalStat(disk, '.git/shallow')) throw gitWriteError('repoReadOnly');
+            },
+            writeFile: async (path, data) => {
+                const name = gitPath(path);
+                if (/^\.git\/objects\/pack\/pack-[\da-f]{40}\.(pack|idx)$/.test(name)) return savePack(disk, name, data);
+                if (name === '.git/shallow' && data === await disk.readText(name)) return;
+                const ref = name.slice(5);
+                if (!ref.startsWith(prefix) || !validRefName(ref)) throw gitWriteError('invalidBranch');
+                const value = data.trim();
+                if (!/^[\da-f]{40}$/.test(value) && !(ref === prefix + 'HEAD' && value.startsWith('ref: ' + prefix) && validRefName(value.slice(5)))) {
+                    throw gitWriteError('invalidBranch');
+                }
+                refs.set(name, data);
+            },
+        }},
+    };
+    onProgress?.({phase, done: 0});
+    let result;
+    if (pushState) {
+        try {
+            result = await gitPush({...network, ref: head.ref, remoteRef: 'refs/heads/' + branch, force: false,
+                onPrePush: ({localRef}) => {
+                    if (localRef.oid !== head.oid) throw gitWriteError('stateChanged');
+                    return true;
+                }});
+        } catch (error) {
+            if (error.code === 'PushRejectedError') throw gitWriteError('nonFastForward');
+            if (error.code === 'GitPushError') throw gitWriteError('pushRejected');
+            throw error;
+        }
+    } else {
+        try {
+            result = await gitFetch({...network, remoteRef: branch ? 'refs/heads/' + branch : 'HEAD'});
+        } catch (error) {
+            if (branch && error.code === 'NotFoundError' && error.data.what === 'refs/heads/' + branch) throw gitWriteError('missingRemoteBranch');
+            throw error;
+        }
+        signal?.throwIfAborted();
+        options.cache = {};
+        const tips = new Set([...refs.values()].map(value => value.trim()).filter(value => !value.startsWith('ref: ')));
+        for (const oid of tips) await readCommit({...options, oid});
+    }
+    if (!refs.size) return result;
+    try {
+        await withGitLocks(disk, refs.keys(), async verify => {
+            const writes = [];
+            for (const [path, data] of refs) {
+                const write = await planWrite(disk, path, data);
+                if (!write.previous || Buffer.from(write.previous).toString() !== data) writes.push(write);
+            }
+            await verify();
+            await applyWrites(disk, writes);
+        });
+    } catch (cause) {
+        if (pushState) throw Object.assign(gitWriteError('pushTrackingFailed'), {cause, published: true, result});
+        throw cause;
+    }
+    return result;
 }
 
 export async function openGitRepository(disk) {
@@ -754,31 +1122,27 @@ export async function openGitRepository(disk) {
         return {...state, staged: replace(previous.staged, staged ? [staged] : []),
             changes: replace(previous.changes, partial.changes), unavailable: replace(previous.unavailable, partial.unavailable)};
     }
-    async function withValidatedGitState(state, committing, onProgress, action) {
+    async function withValidatedGitState(state, committing, onProgress, action, extraLocks = []) {
         if (state.writeIssue) throw gitWriteError(state.writeIssue);
         await disk.checkAccess('.git', {writable: true, request: true});
-        async function validate() {
+        async function validate(expectedSignature = state.signature) {
             const fresh = await readGitState(options, disk);
             if (fresh.writeIssue) throw gitWriteError(fresh.writeIssue);
-            if (fresh.signature !== state.signature || fresh.head.ref !== state.head.ref || fresh.head.oid !== state.head.oid) {
+            if (fresh.signature !== expectedSignature || fresh.head.ref !== state.head.ref || fresh.head.oid !== state.head.oid) {
                 throw gitWriteError('stateChanged');
             }
             return fresh;
         }
-        async function edit() {
-            onProgress?.({phase: 'checkGit'});
-            const target = committing ? '.git/' + (await validate()).head.ref : '.git/index';
-            const locks = committing ? new Set(['.git/index', '.git/HEAD', target]) : ['.git/index'];
-            return withGitLocks(disk, locks, async verifyOwnership => {
-                const fresh = await validate();
-                return action(fresh.index, target, async () => {
-                    await validate();
-                    await verifyOwnership();
-                });
+        onProgress?.({phase: 'checkGit'});
+        const target = committing ? '.git/' + (await validate()).head.ref : '.git/index';
+        const locks = committing ? new Set(['.git/index', '.git/HEAD', target, ...extraLocks]) : ['.git/index'];
+        return withGitLocks(disk, locks, async verifyOwnership => {
+            const fresh = await validate();
+            return action(fresh.index, target, async expectedSignature => {
+                await validate(expectedSignature);
+                await verifyOwnership();
             });
-        }
-        // Git lock files coordinate with native clients; Web Locks serialize browser tabs.
-        return globalThis.navigator?.locks ? navigator.locks.request('gtools-git-write', edit) : edit();
+        });
     }
     async function mutate(state, committing, prepare, {path, onProgress}) {
         return withValidatedGitState(state, committing, onProgress, async (index, target, verify) => {
@@ -812,8 +1176,8 @@ export async function openGitRepository(disk) {
         index.set(path, {path, oid, size: raw.length, mode});
         return oid;
     }
-    async function unstageIndexPath(write, index, path, before, progress) {
-        progress('prepareIndex');
+    async function setIndexPath(write, index, path, before, progress) {
+        progress?.('prepareIndex');
         if (!before) {
             await updateIndex({...write, filepath: path, remove: true, force: true});
             index.delete(path);
@@ -837,7 +1201,7 @@ export async function openGitRepository(disk) {
                 try {
                     result = staging
                         ? await stageIndexPath(write, index, path, eolByPath?.get(path), progress)
-                        : await unstageIndexPath(write, index, path, rows.get(path).before, progress);
+                        : await setIndexPath(write, index, path, rows.get(path).before, progress);
                 } catch (error) {
                     error.path ??= path;
                     throw error;
@@ -870,8 +1234,138 @@ export async function openGitRepository(disk) {
             return removing ? disk.remove(path, {kind: 'file', expectedVersion}) : disk.writeBlob(path, blob, {expectedVersion});
         });
     }
+    async function listFiles({ref = 'HEAD', baseRef} = {}) {
+        // Both sides are Git trees. An absent entry here is authoritative.
+        const trees = baseRef ? [TREE({ref: baseRef}), TREE({ref})] : [TREE({ref})];
+        const rows = await walk({...options, trees, map: async (path, entries) => {
+            const [a, b] = await Promise.all((baseRef ? entries : [null, entries[0]]).map(describe));
+            if (a && b && a.oid === b.oid && a.mode === b.mode) return null;
+            const before = a?.type === 'tree' ? null : a;
+            const after = b?.type === 'tree' ? null : b;
+            if (before || after) return {path, before, after};
+        }});
+        return rows || [];
+    }
+    function requireCleanWorktree(state) {
+        if (state.writeIssue) throw gitWriteError(state.writeIssue);
+        if (state.changes.length || state.staged.length || state.unavailable.length ||
+            [...state.index.values()].some(entry => entry.skip || entry.intentToAdd)) throw gitWriteError('dirtyWorktree');
+    }
+    async function prepareCheckout(index, files, {signal, onProgress}) {
+        const next = new Map(index);
+        const pendingEntries = new Map(index);
+        const writes = [];
+        const pending = {};
+        const write = {...options, cache: {}, fs: mutationFileSystem(options, disk, pending)};
+        const [autoCrlf, caseSetting] = await Promise.all(['core.autocrlf', 'core.ignorecase'].map(path => getConfig({...options, path})));
+        const ignoreCase = /^(true|on|yes|1)$/i.test(caseSetting);
+        const attributes = worktreeAttributes(disk, index, readObject, ignoreCase, signal);
+        const names = new Set(ignoreCase ? [...index.keys()].map(path => path.toLowerCase()) : index.keys());
+        for (const {path, before, after} of files) {
+            assertNoPathConflict(index, path);
+            // 浏览器文件接口无法安全处理符号链接、子模块、可执行位或文件与目录互换。
+            const oldMode = before?.mode ?? 0o100644;
+            const newMode = after?.mode ?? 0o100644;
+            if (oldMode !== newMode || ![0o100644, 0o100755].includes(newMode)) {
+                throw Object.assign(gitWriteError('pathConflict'), {path});
+            }
+            const key = ignoreCase ? path.toLowerCase() : path;
+            if (!before && names.has(key)) throw Object.assign(gitWriteError('pathConflict'), {path});
+            names.add(key);
+            if (after) next.set(path, after);
+            else next.delete(path);
+        }
+        for (const {path, before, after} of files) {
+            signal?.throwIfAborted();
+            onProgress?.({phase: 'prepareIndex', path, done: writes.length, total: files.length});
+            await checkNestedRepository(disk, path);
+            const data = after ? await checkoutBlob(options, disk, readObject, next, path, true) : null;
+            const change = await planWrite(disk, path, data);
+            // 忽略列表中的文件也不能被新增路径覆盖。原文件在状态扫描后可能已被外部修改。
+            if (!before && change.previous) throw Object.assign(gitWriteError('pathConflict'), {path});
+            if (before && (!change.previous || await compareWorktreeBlob(change.previous, index.get(path), attributes, autoCrlf))) {
+                throw Object.assign(gitWriteError('dirtyWorktree'), {path});
+            }
+            writes.push(change);
+            await setIndexPath(write, pendingEntries, path, after);
+        }
+        if (writes.length) {
+            if (!pending.bytes) throw gitWriteError('stateChanged');
+            writes.push(await planWrite(disk, '.git/index', pending.bytes));
+        }
+        return writes;
+    }
+    async function pull(state, args) {
+        const {branch} = args;
+        checkBranch(branch);
+        if (!state.head.ref.startsWith('refs/heads/')) throw gitWriteError('invalidBranch');
+        requireCleanWorktree(state);
+        const {fetchHead: oid} = await transfer(options, disk, args);
+        if (!oid) throw gitWriteError('missingRemoteBranch');
+        const current = state.head.oid;
+        if (current === oid) return {oid: current, paths: [], deleted: []};
+        if (current && !await isDescendent({...options, oid, ancestor: current})) {
+            if (await isDescendent({...options, oid: current, ancestor: oid})) return {oid: current, paths: [], deleted: []};
+            throw gitWriteError('nonFastForward');
+        }
+        return checkoutCommit(state, args, oid);
+    }
+    async function switchBranch(state, args) {
+        const {branch, signal} = args;
+        signal?.throwIfAborted();
+        checkBranch(branch);
+        if (!state.head.ref.startsWith('refs/heads/') || !state.head.oid) throw gitWriteError('invalidBranch');
+        requireCleanWorktree(state);
+        const ref = 'refs/heads/' + branch;
+        const oid = await localBranchOid(disk, ref);
+        if ((await readCommit({...options, oid})).oid !== oid) throw gitWriteError('repoReadOnly');
+        return checkoutCommit(state, args, oid, ref);
+    }
+    async function checkoutCommit(state, args, oid, switchRef) {
+        const {signal, onProgress, beforeCheckout, beforeWrite} = args;
+        async function verifyDestination() {
+            if (!switchRef) return;
+            if (await localBranchOid(disk, switchRef) !== oid) throw gitWriteError('stateChanged');
+            await checkOtherWorktrees(disk, switchRef, signal);
+        }
+        return withValidatedGitState(state, true, onProgress, async (index, currentRef, verify) => {
+            await verifyDestination();
+            requireCleanWorktree(await status({signal, onProgress}));
+            if (switchRef === state.head.ref) return {oid, paths: [], deleted: []};
+            // 快进移动当前分支，切换分支只修改 HEAD。即使两个分支指向同一提交也要更新 HEAD。
+            const target = switchRef ? '.git/HEAD' : currentRef;
+            const files = oid === state.head.oid ? [] : await listFiles({ref: oid, baseRef: state.head.oid});
+            const paths = files.map(file => file.path);
+            const deleted = files.filter(file => !file.after).map(file => file.path);
+            const writes = await prepareCheckout(index, files, args);
+            const newSignature = files.length ? Buffer.from(writes.at(-1).data.subarray(-INDEX_HASH_BYTES)).toString('hex') : state.signature;
+            writes.push(await planWrite(disk, target, (switchRef ? 'ref: ' + switchRef : oid) + '\n'));
+            await beforeCheckout?.(paths);
+            await verify();
+            await verifyDestination();
+            let done = 0;
+            await applyWrites(disk, writes, async ({path}) => {
+                signal?.throwIfAborted();
+                const phase = path === target ? 'writeRef' : path === '.git/index' ? 'writeIndex' : 'checkout';
+                onProgress?.({phase, path, done, total: paths.length});
+                if (phase === 'checkout') done++;
+                if (phase === 'writeIndex') await verify();
+                if (phase === 'writeRef') {
+                    await verify(newSignature);
+                    await verifyDestination();
+                }
+                beforeWrite?.();
+            });
+            lastIndexEdit = null;
+            return {oid, paths, deleted};
+        }, switchRef ? ['.git/' + switchRef] : []);
+    }
     return {
-        status, refreshPath,
+        status, refreshPath, pull, switchBranch,
+        remoteStatus: args => remoteStatus(options, disk, args),
+        fetch: args => transfer(options, disk, {...args, branch: undefined}),
+        push: (state, args) => transfer(options, disk, args, state),
+        createBranch: (name, oid) => createBranch(options, disk, name, oid),
         async author() {
             const [name, email] = await Promise.all(['user.name', 'user.email'].map(path => getConfig({...options, path})));
             return {name: name || '', email: email || ''};
@@ -920,18 +1414,7 @@ export async function openGitRepository(disk) {
         listCommits({ref = 'HEAD', depth} = {}) {
             return log({...options, ref, depth});
         },
-        async listFiles({ref = 'HEAD', baseRef} = {}) {
-            // Both sides are Git trees. An absent entry here is authoritative.
-            const trees = baseRef ? [TREE({ref: baseRef}), TREE({ref})] : [TREE({ref})];
-            const rows = await walk({...options, trees, map: async (path, entries) => {
-                const [a, b] = await Promise.all((baseRef ? entries : [null, entries[0]]).map(describe));
-                if (a && b && a.oid === b.oid && a.mode === b.mode) return null;
-                const before = a?.type === 'tree' ? null : a;
-                const after = b?.type === 'tree' ? null : b;
-                if (before || after) return {path, before, after};
-            }});
-            return rows || [];
-        },
+        listFiles,
         readBlob: readObject,
     };
 }

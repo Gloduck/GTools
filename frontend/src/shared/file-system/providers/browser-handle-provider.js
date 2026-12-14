@@ -193,9 +193,14 @@ class BrowserHandleProvider extends FileSystemProvider {
                 commit: async () => {
                     try {
                         await writable.close();
-                        return await this.stat(normalizedPath);
                     } catch (error) {
                         throw translateHandleError(error, normalizedPath);
+                    }
+                    try {
+                        return await this.stat(normalizedPath);
+                    } catch (error) {
+                        // close 成功即已落盘，读取新版本失败时让调用方知道本次写入已经生效。
+                        throw Object.assign(translateHandleError(error, normalizedPath), {writeCommitted: true});
                     }
                 },
                 abort: async (reason) => {

@@ -29,4 +29,23 @@ test('手动导入设置 URL 在本页确认、取消和处理无效链接', asy
     await dialog.getByRole('button', {name: '覆盖配置'}).click();
     await expect.poll(readEmail).toBe(email);
     expect(page.url()).toBe(originalUrl);
+
+    // 只截获测试页面生成的链接，不读写系统剪贴板。
+    await page.evaluate(() => {
+        navigator.clipboard.writeText = async value => { window.exportedSettings = value; };
+    });
+    await page.getByRole('button', {name: '添加 Git 凭据'}).click();
+    const credential = page.locator('.git-credential');
+    await credential.getByPlaceholder('github.com').fill('git.example');
+    await credential.getByLabel('用户名（默认 git）').fill('alice');
+    await credential.getByLabel('Token').fill('test-token');
+    await page.getByRole('button', {name: '复制导出 URL'}).click();
+    await page.waitForFunction(() => window.exportedSettings);
+    await credential.getByRole('button', {name: '删除 Git 凭据'}).click();
+    await expect(credential).toHaveCount(0);
+    await paste(await page.evaluate(() => window.exportedSettings));
+    await dialog.getByRole('button', {name: '覆盖配置'}).click();
+    await expect(credential.getByPlaceholder('github.com')).toHaveValue('git.example');
+    await expect(credential.getByLabel('用户名（默认 git）')).toHaveValue('alice');
+    await expect(credential.getByLabel('Token')).toHaveValue('test-token');
 });

@@ -144,6 +144,9 @@
               <small v-if="gitElapsedSeconds" aria-hidden="true">{{ tr('git.elapsed', { seconds: gitElapsedSeconds }) }}</small>
             </div>
           </div>
+          <button v-if="gitPanel?.repository" type="button" class="icon-button" data-git-action="createBranch" :title="tr('git.createBranch')" :aria-label="tr('git.createBranch')" :disabled="!canWriteGit || !gitPanel.worktree?.head.oid" @click="createGitBranch()">
+            <span class="codicon codicon-git-branch-create" aria-hidden="true"></span>
+          </button>
           <button type="button" class="icon-button" :title="tr('git.refresh')" :aria-label="tr('git.refresh')" :disabled="!gitPanel || gitPanel.loadingRepository || gitPanel.writing" @click="refreshGitPanel()">
             <span class="codicon codicon-refresh" aria-hidden="true"></span>
           </button>
@@ -152,6 +155,34 @@
         <p v-else-if="gitPanel.repositoryError" class="git-message" role="alert">{{ gitPanel.repositoryError }}</p>
         <div v-else class="git-sections">
           <div class="git-status-panel">
+            <template v-if="gitSync?.remotes.length">
+              <div class="git-remote-toolbar">
+                <button type="button" data-git-action="unpushed" :aria-pressed="gitPanel.onlyUnpushed" :title="tr('git.unpushed')" :disabled="!gitPanel.onlyUnpushed && !gitSync.ahead" @click="toggleUnpushed">
+                  <span class="codicon codicon-git-branch" aria-hidden="true"></span>
+                  <span class="name">{{ gitCommitTarget }}</span>
+                  <span v-if="gitSync.ahead != null">↑{{ gitSync.ahead }} ↓{{ gitSync.behind }}</span>
+                </button>
+                <button v-for="action in ['fetch', 'pull', 'push']" :key="action" type="button" :data-git-action="action"
+                        :disabled="!canRunGitSync(action)"
+                        :title="tr('git.' + action)" @click="syncGit(action)">{{ tr('git.' + action) }}</button>
+              </div>
+              <details class="git-remote-details">
+                <summary :title="gitRemote?.url">{{ gitSync.remote }} / {{ gitSync.branch || '—' }}</summary>
+                <label v-if="gitSync.remotes.length > 1 || !gitRemote || gitSync.selectedRemote || gitSync.pushRemote !== gitSync.remote" class="setting-row">{{ tr('git.remote') }}
+                  <select :value="gitSync.selectedRemote || ''" :disabled="!canSyncGit" @change="loadGitRemote(gitPanel, $event.target.value)">
+                    <option value="">{{ tr('git.autoRemote') }}</option>
+                    <option v-for="remote in gitSync.remotes" :key="remote.name" :value="remote.name">{{ remote.name }}</option>
+                  </select>
+                </label>
+                <div>{{ gitRemote?.url }}</div>
+                <div>{{ tr('git.upstream') }} · {{ gitSync.upstream ? gitSync.upstream.remote + '/' + gitSync.upstream.branch : tr('git.noUpstream') }}</div>
+                <div v-if="gitSync.pushUrl && (gitSync.pushRemote !== gitSync.remote || gitSync.pushUrl !== gitRemote?.url)">{{ tr('git.push') }} · {{ gitSync.pushRemote }}/{{ gitSync.pushBranch }} · {{ gitSync.pushUrl }}</div>
+                <small>{{ isBackendEnabled() ? tr('git.via', { url: settings.backend.baseUrl }) : tr('git.direct') }}</small>
+              </details>
+              <p v-if="!gitRemote" class="git-message git-write-error" role="alert">{{ tr('git.missingUpstreamRemote') }}</p>
+              <p v-if="gitSync.pushIssue && (gitRemote || gitSync.pushRemote !== gitSync.remote)" class="git-message git-write-error" role="alert">{{ tr('git.push') }} · {{ gitSync.pushRemote }} · {{ tr('git.' + gitSync.pushIssue) }}</p>
+            </template>
+            <p v-if="gitPanel.remoteError" class="git-message git-write-error" role="alert">{{ gitPanel.remoteError }}</p>
             <form v-if="gitPanel.worktree && !gitPanel.worktree.writeIssue" class="git-commit-form" @submit.prevent="commitGitChanges">
               <textarea v-model="gitPanel.message" rows="2" :aria-label="tr('git.commitMessage')" :placeholder="tr('git.commitMessage')"
                         :disabled="gitPanel.writing" @keydown.ctrl.enter.prevent="commitGitChanges" @keydown.meta.enter.prevent="commitGitChanges"></textarea>
@@ -212,15 +243,24 @@
             <h2 class="git-section-heading">{{ tr('git.branches') }}</h2>
             <p v-if="gitPanel.branchesError" class="git-message" role="alert">{{ gitPanel.branchesError }}</p>
             <ul class="tree-list git-branch-list">
-              <li v-for="branch in gitPanel.branches" :key="branch.ref">
+              <li v-for="branch in gitPanel.branches" :key="branch.ref" class="git-list-row" :class="{ selected: gitPanel.branchRef === branch.ref }">
                 <button class="tree-row git-branch-row" type="button" :aria-pressed="gitPanel.branchRef === branch.ref" :title="branch.ref" @click="selectGitBranch(branch.ref)">
                   <span class="codicon icon" :class="branch.remote ? 'codicon-cloud' : 'codicon-git-branch'" aria-hidden="true"></span>
                   <span class="name">{{ branch.name }}</span>
                   <small v-if="gitPanel.currentBranch === branch.ref">{{ tr('git.currentBranch') }}</small>
                 </button>
+                <button v-if="branch.ref.startsWith('refs/heads/') && branch.ref !== gitPanel.currentBranch"
+                        type="button" class="git-row-action" :disabled="!canWriteGit || !gitPanel.worktree.head.oid || gitPanel.worktree.head.ref === 'HEAD'"
+                        :title="tr('git.switchTo', { name: branch.name })" :aria-label="tr('git.switchTo', { name: branch.name })" @click="switchGitBranch(branch)">
+                  <span class="codicon codicon-arrow-swap" aria-hidden="true"></span>
+                </button>
               </li>
             </ul>
-            <h3 v-if="gitPanel.branchRef" class="git-history-heading">{{ tr('git.commits') }} <span>{{ gitPanel.branches.find(branch => branch.ref === gitPanel.branchRef)?.name }}</span></h3>
+            <h3 v-if="gitPanel.branchRef" class="git-history-heading">{{ tr(gitPanel.onlyUnpushed ? 'git.unpushed' : 'git.commits') }} <span>{{ gitPanel.branches.find(branch => branch.ref === gitPanel.branchRef)?.name }}</span>
+              <button v-if="selectedGitCommit" type="button" class="git-inline-action" :disabled="!canWriteGit" :title="tr('git.branchFromCommit')" :aria-label="tr('git.branchFromCommit')" @click="createGitBranch(selectedGitCommit.oid)">
+                <span class="codicon codicon-git-branch-create" aria-hidden="true"></span>
+              </button>
+            </h3>
             <div class="git-list" @scroll="gitFileMenu = null">
               <p v-if="gitPanel.historyError" class="git-message" role="alert">{{ gitPanel.historyError }}</p>
               <ol class="tree-list" :aria-label="tr('git.commits')">
@@ -565,6 +605,22 @@
             </label>
             <small class="setting-hint">{{ tr('settings.gitAuthorHint') }}</small>
             <small v-if="gitAuthorInvalidField" role="alert">{{ tr('git.invalidAuthor') }}</small>
+          </section>
+          <section ref="gitCredentialsSection" class="setting-row keybinding-card" :aria-label="tr('git.credentials')">
+            <div class="setting-title-row">
+              <span>{{ tr('git.credentials') }}</span>
+              <button type="button" class="git-inline-action" :aria-label="tr('git.addCredential')" :title="tr('git.addCredential')" @click="addGitCredential()"><span class="codicon codicon-add"></span></button>
+            </div>
+            <small class="setting-hint">{{ tr('git.credentialHint') }}</small>
+            <div v-for="(credential, index) in settings.git.credentials" :key="index" class="setting-row git-credential">
+              <div class="setting-title-row">
+                <input v-model.trim="credential.host" :aria-label="tr('git.host')" spellcheck="false" placeholder="github.com" />
+                <button type="button" class="git-inline-action" :aria-label="tr('git.removeCredential')" :title="tr('git.removeCredential')" @click="settings.git.credentials.splice(index, 1)"><span class="codicon codicon-trash"></span></button>
+              </div>
+              <small v-if="credential.host && !validGitHost(credential)" role="alert">{{ tr('git.invalidHost') }}</small>
+              <input v-model.trim="credential.username" :aria-label="tr('git.username')" :placeholder="tr('git.username')" autocomplete="off" spellcheck="false" />
+              <input v-model.trim="credential.token" type="password" aria-label="Token" placeholder="Token" autocomplete="new-password" />
+            </div>
           </section>
           <section class="setting-row keybinding-card">
             <div class="setting-title-row">
@@ -1148,6 +1204,7 @@ import { NetworkLimit } from "@/shared/network-limit.js";
 import { enableEditorPwa } from "@/shared/pwa-install.js";
 import { downloadDirectory, downloadFile } from "@/shared/file-downloader.js";
 import { RequestProxy } from "@/shared/request-proxy.js";
+import { createGitTransport, gitCredentialHost, gitHttpsUrl } from "@/shared/git-remote.js";
 import { AiCredentialStore } from "@/shared/ai-credential-store.js";
 import { currentLocale, setLocale, t, translateErrorMessage } from "@/i18n/index.js";
 import { codeEditorMessages } from "@/i18n/messages/code-editor.js";
@@ -1160,6 +1217,7 @@ import {
 } from "@/shared/file-system/index.js";
 
 const gitPanel = shallowRef(null);
+const gitCredentialsSection = ref(null);
 const gitAuthorNameInput = ref(null);
 const gitAuthorEmailInput = ref(null);
 const gitAuthorInvalidField = ref("");
@@ -1212,7 +1270,7 @@ const PREVIEW_MIN_WIDTH = 280;
 const PREVIEW_MAX_WIDTH = 900;
 const DEFAULT_PREVIEW_WIDTH = 480;
 const AI_MESSAGES_BOTTOM_TOLERANCE_PX = 2;
-const defaultSettings = { theme: "vs-dark", locale: "zh-CN", fontSize: 14, wordWrap: false, minimap: true, maxMemoryReadBytes: DEFAULT_MAX_MEMORY_READ_BYTES, maxMemoryWriteBytes: DEFAULT_MAX_MEMORY_WRITE_BYTES, shortcuts: { ...vscodeShortcuts }, git: { name: "", email: "" }, ai: { ...defaultAiSettings }, backend: { ...defaultBackendSettings }, ssh: { ...defaultSshSettings }, localExecutor: normalizeLocalExecutorSettings() };
+const defaultSettings = { theme: "vs-dark", locale: "zh-CN", fontSize: 14, wordWrap: false, minimap: true, maxMemoryReadBytes: DEFAULT_MAX_MEMORY_READ_BYTES, maxMemoryWriteBytes: DEFAULT_MAX_MEMORY_WRITE_BYTES, shortcuts: { ...vscodeShortcuts }, git: { name: "", email: "", credentials: [] }, ai: { ...defaultAiSettings }, backend: { ...defaultBackendSettings }, ssh: { ...defaultSshSettings }, localExecutor: normalizeLocalExecutorSettings() };
 
 const AI_COMPLETION_MANUAL_PREFIX_CHARS = 500;
 const AI_COMPLETION_MANUAL_SUFFIX_CHARS = 500;
@@ -3064,6 +3122,10 @@ function touchSshState() {
 }
 
 const selectedGitCommit = computed(() => gitPanel.value?.commits.find(item => item.oid === gitPanel.value.revision));
+const gitSync = computed(() => gitPanel.value?.sync);
+const gitRemote = computed(() => gitSync.value?.remotes.find(item => item.name === gitSync.value.remote));
+const canSyncGit = computed(() => canWriteGit.value && !gitPanel.value.loadingRemote && gitSync.value?.head?.ref === gitPanel.value.worktree.head.ref
+  && gitSync.value.head.oid === gitPanel.value.worktree.head.oid);
 const canWriteGit = computed(() => {
   const panel = gitPanel.value;
   return panel?.worktree && !panel.worktree.writeIssue && !panel.writing && !panel.loadingWorktree && !panel.loadingRepository;
@@ -3073,13 +3135,20 @@ const gitCommitTarget = computed(() => {
   return head?.ref === "HEAD" ? "HEAD (" + head.oid.slice(0, 8) + ")" : head?.ref.replace(/^refs\/heads\//, "");
 });
 
+const gitTransferPhases = new Map([
+  ["Counting objects", "countObjects"], ["Compressing objects", "compressObjects"],
+  ["Receiving objects", "receiveObjects"], ["Resolving deltas", "resolveDeltas"],
+]);
+
 const gitActivity = computed(() => {
   const panel = gitPanel.value;
   if (activeView.value !== "git" || !sidePanelVisible.value || !panel) return null;
   const write = panel.writing;
   const progress = panel.scanProgress || write;
   if (!progress) return null;
-  const phase = tr("git.progress." + progress.phase, { done: progress.done, total: progress.total });
+  const phaseKey = gitTransferPhases.get(progress.gitPhase) || progress.phase;
+  let phase = tr("git.progress." + phaseKey, { done: progress.done, total: progress.total });
+  if (progress.total && ["fetch", "push", "checkout", "prepareIndex"].includes(progress.phase)) phase += " " + progress.done + "/" + progress.total;
   return {
     title: write ? tr(write.title, { path: write.path, count: write.count, branch: gitCommitTarget.value }) :
       tr(progress.background ? "git.progress.background" : "git.progress.scan"),
@@ -3108,6 +3177,8 @@ watch([activeView, fileSession, gitPanel], ([view, session, panel], [previousVie
       worktree: null, worktreeOpen: true, stagedOpen: true, loadingWorktree: false, worktreeError: "",
       writing: null, scanProgress: null, writeError: "", message: "", repositoryAuthor: null,
       branches: [], currentBranch: "", branchRef: "", branchesError: "",
+      sync: null, remoteError: "", loadingRemote: false, onlyUnpushed: false,
+      controller: new AbortController(),
       commits: [], revision: "", baseRef: "", files: [], hasMore: false,
       loadingHistory: false, loadingFiles: false, historyError: "", filesError: "",
     });
@@ -3127,6 +3198,7 @@ function cancelGitScan(panel) {
 }
 
 function resetGitPanel() {
+  gitPanel.value?.controller.abort();
   cancelGitScan(gitPanel.value);
   for (const selection of Object.values(gitSelections)) {
     selection.paths.clear();
@@ -3169,6 +3241,14 @@ async function refreshGitWorktree({operation, previous, path, background = false
     const result = partial ?? await panel.repository.status({ signal, onProgress });
     if (controller.signal.aborted) return;
     panel.worktree = { ...result, staged: result.staged.map(gitFileRow), changes: result.changes.map(gitFileRow) };
+    // 离开 Git 视图期间，其他客户端可能已切换分支。同步目标必须随 HEAD 重新计算。
+    if (operation?.kind === "switchBranch" && previous.head.ref !== result.head.ref) {
+      // 同一提交也可能属于不同分支，切换后跟随新的 HEAD 浏览历史并重新读取上游。
+      panel.branchRef = "";
+      await updateGitRefs(panel, true);
+    } else if (panel.sync && !panel.loadingRemote && (panel.sync.head.ref !== result.head.ref || panel.sync.head.oid !== result.head.oid)) {
+      void updateGitRefs(panel, panel.sync.head.ref !== result.head.ref);
+    }
     for (const group of gitChangeGroups) {
       const selection = gitSelections[group.mode];
       const changes = new Map(result[group.files].map(file => [file.path, file.change]));
@@ -3208,32 +3288,29 @@ async function refreshGitPanel() {
   panel.writeError = "";
   try {
     const { openGitRepository } = await import("@/shared/git.js");
+    if (panel !== gitPanel.value) return;
     const repository = await openGitRepository(panel.disk);
     if (panel !== gitPanel.value) return;
     panel.repository = repository;
     void refreshGitWorktree();
-    panel.branchesError = "";
-    try {
-      const [{ current, branches }, author] = await Promise.all([repository.listBranches(),
-        repository.author().catch(() => ({ name: "", email: "" }))]);
-      if (panel !== gitPanel.value) return;
-      panel.repositoryAuthor = author;
-      panel.branches = branches;
-      panel.currentBranch = current;
-      if (!branches.some(branch => branch.ref === panel.branchRef)) selectGitBranch(current);
-      else void loadGitCommits();
-    } catch (error) {
-      panel.branchesError = error.message;
-    }
+    void loadGitRemote(panel);
+    const [, author] = await Promise.all([loadGitBranches(panel), repository.author().catch(() => null)]);
+    panel.repositoryAuthor = author;
   } catch (error) {
+    panel.repository = panel.worktree = panel.sync = null;
     panel.repositoryError = error.path === ".git" && ["FILE_NOT_FOUND", "FILE_NOT_DIRECTORY"].includes(error.code)
-      ? tr("git.gitDir") : error.message;
+      ? tr("git.gitDir") : gitActionError(error);
   } finally {
     panel.loadingRepository = false;
   }
 }
 
 function gitActionError(error) {
+  if (error.code === "HttpError") {
+    const status = error.data.statusCode;
+    return tr([401, 403, 203].includes(status) ? "git.authFailed" : "git.httpFailed", { status });
+  }
+  if (error.code === "SmartHttpError") return tr("git.invalidRemote");
   if (error.gitReason) return tr("git." + error.gitReason, { path: error.path });
   if (error.code === "FILE_PERMISSION_DENIED") return tr("git.writePermission", { path: error.path });
   return formatFileOperationError(error);
@@ -3255,6 +3332,8 @@ async function runGitWrite(kind, paths, action, state = gitPanel.value?.worktree
   let completed = false;
   try {
     const result = await action(panel, state, event => {
+      operation.gitPhase = event.gitPhase;
+      operation.total = event.total;
       operation.phase = event.phase;
       if (event.path !== undefined) operation.currentPath = event.path;
       if (event.done !== undefined) operation.done = event.done;
@@ -3278,6 +3357,209 @@ async function runGitWrite(kind, paths, action, state = gitPanel.value?.worktree
       }));
     }
   }
+}
+
+async function loadGitRemote(panel, remote) {
+  const request = Symbol();
+  const initialHead = panel.worktree?.head;
+  panel.loadingRemote = request;
+  panel.remoteError = "";
+  try {
+    const sync = await panel.repository.remoteStatus({ remote, signal: panel.controller.signal });
+    if (panel.loadingRemote !== request || panel !== gitPanel.value) return;
+    // 统计期间可能已完成本地提交。仅在本次读取期间工作区更新且结果过期时重读。
+    const current = panel.worktree?.head;
+    if (current && current !== initialHead && (current.ref !== sync.head.ref || current.oid !== sync.head.oid)) {
+      return loadGitRemote(panel, remote);
+    }
+    panel.sync = sync;
+    if (sync.comparisonFailed) panel.remoteError = tr("git.comparisonFailed");
+    if (panel.onlyUnpushed) {
+      panel.onlyUnpushed = Boolean(sync.ahead);
+      void loadGitCommits();
+    }
+  } catch (error) {
+    if (panel.loadingRemote !== request || panel !== gitPanel.value) return;
+    panel.sync = null;
+    panel.onlyUnpushed = false;
+    panel.remoteError = gitActionError(error);
+  } finally {
+    if (panel.loadingRemote === request) panel.loadingRemote = false;
+  }
+}
+
+function toggleUnpushed() {
+  const panel = gitPanel.value;
+  panel.onlyUnpushed = !panel.onlyUnpushed;
+  panel.branchRef = panel.currentBranch;
+  panel.commits = [];
+  panel.baseRef = panel.revision = "";
+  void loadGitCommits();
+}
+
+function validGitHost(credential) {
+  const host = gitCredentialHost(credential.host);
+  return host && settings.git.credentials.filter(item => gitCredentialHost(item.host) === host).length === 1;
+}
+
+function addGitCredential() {
+  settings.git.credentials.push({ host: "", username: "", token: "" });
+  nextTick(() => gitCredentialsSection.value?.querySelector(".git-credential:last-child input")?.focus());
+}
+
+async function updateGitRefs(panel, resetRemote = false) {
+  if (panel !== gitPanel.value) return;
+  if (resetRemote) panel.onlyUnpushed = false;
+  await Promise.all([loadGitRemote(panel, resetRemote ? undefined : panel.sync?.selectedRemote), loadGitBranches(panel)]);
+}
+
+async function loadGitBranches(panel) {
+  try {
+    const { current, branches } = await panel.repository.listBranches();
+    if (panel !== gitPanel.value) return;
+    panel.branchesError = "";
+    panel.currentBranch = current;
+    panel.branches = branches;
+    if (!branches.some(branch => branch.ref === panel.branchRef)) selectGitBranch(current);
+    else if (!panel.onlyUnpushed) await loadGitCommits();
+  } catch (error) {
+    panel.branchesError = gitActionError(error);
+  }
+}
+
+async function createGitBranch(revision) {
+  const panel = gitPanel.value;
+  const oid = revision || panel.worktree.head.oid;
+  const name = await showPrompt(tr("git.branchHint", { oid: oid.slice(0, 8) }), "", {
+    title: tr("git.createBranch"), inputLabel: tr("git.branchName"), confirmLabel: tr("git.createBranch"),
+  });
+  if (!name?.trim() || gitPanel.value !== panel) return;
+  const created = await runGitWrite("createBranch", [], async () => {
+    const result = await panel.repository.createBranch(name.trim(), oid);
+    await updateGitRefs(panel);
+    return result;
+  });
+  if (created && gitPanel.value === panel) setStatus(tr("git.completed.createBranch", { name: name.trim() }), "Git");
+}
+
+async function switchGitBranch(branch) {
+  const panel = gitPanel.value;
+  const switched = await runGitWrite("switchBranch", [], async (_, state, onProgress) => {
+    await checkoutGitWorkspace(panel, state, panel.repository.switchBranch, {
+      branch: branch.name, signal: panel.controller.signal, onProgress,
+    });
+    return true;
+  });
+  if (switched && gitPanel.value === panel) setStatus(tr("git.completed.switchBranch", { name: branch.name }), "Git");
+}
+
+function canRunGitSync(kind) {
+  if (!canSyncGit.value) return false;
+  const sync = gitSync.value;
+  if (kind === "push") return Boolean(sync.head.oid && sync.pushBranch && sync.pushUrl);
+  return Boolean(gitRemote.value && (kind === "fetch" || sync.branch));
+}
+
+async function syncGit(kind) {
+  if (!canRunGitSync(kind)) return;
+  const panel = gitPanel.value;
+  const { sync } = panel;
+  const { configVersion } = sync;
+  const remote = kind === "push" ? sync.pushRemote : sync.remote;
+  const branch = kind === "push" ? sync.pushBranch : sync.branch;
+  const sourceUrl = kind === "push" ? sync.pushUrl : gitRemote.value.url;
+  const url = gitHttpsUrl(sourceUrl);
+  const synced = await runGitWrite(kind, [], async (_, state, onProgress) => {
+    if (!url) throw new Error(tr("git.invalidRemote"));
+    const { host } = new URL(url);
+    const credential = settings.git.credentials.find(item => gitCredentialHost(item.host) === host);
+    if (credential && !validGitHost(credential)) throw new Error(tr("git.invalidHost"));
+    const backendUrl = isBackendEnabled() ? getBackendBaseUrl() : "";
+    if (backendUrl && credential?.token && new URL(backendUrl).protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(backendUrl).hostname)) {
+      throw new Error(tr("git.secureBackend"));
+    }
+    if (kind === "push" || (credential?.token && backendUrl && new URL(backendUrl).origin !== location.origin)) {
+      onProgress({ phase: "confirmRemote" });
+      const destination = kind === "push" ? tr("git.pushTarget", { from: gitCommitTarget.value, branch }) : tr("git." + kind);
+      const lines = [destination, remote + " · " + url];
+      if (kind !== "push") lines.push(tr("git.via", { url: backendUrl }));
+      const confirmed = await showConfirm(lines.join("\n"), { title: tr("git." + kind), confirmLabel: tr("git." + kind) });
+      if (!confirmed || gitPanel.value !== panel) return false;
+    }
+    const transport = createGitTransport({ url, credential: credential && { ...credential, host }, backendUrl, signal: panel.controller.signal });
+    const options = { ...transport, remote, branch, configVersion, sourceUrl, onProgress };
+    try {
+      onProgress({ phase: "connect" });
+      if (kind === "pull") await checkoutGitWorkspace(panel, state, panel.repository.pull, options);
+      else if (kind === "fetch") await panel.repository.fetch(options);
+      else await panel.repository.push(state, options);
+      return true;
+    } catch (error) {
+      if (error instanceof TypeError && !backendUrl && /fetch|network/i.test(error.message)) throw new Error(tr("git.directFailed"));
+      throw error;
+    } finally {
+      // 即使快进被拒绝，fetch 也可能已经成功更新远程跟踪分支。
+      onProgress({ phase: "refreshHistory" });
+      await updateGitRefs(panel);
+    }
+  });
+  if (synced && panel === gitPanel.value) setStatus(tr("git.completed." + kind), remote + (kind === "fetch" ? "" : "/" + branch));
+}
+
+async function checkoutGitWorkspace(panel, state, checkout, options) {
+  const workspace = captureWorkspace();
+  function beforeWrite() {
+    assertCurrentWorkspace(workspace);
+    if (gitPanel.value !== panel || hasUnsavedFiles() || workspace.session.listChanges().length) throw new Error(tr("git.dirtyWorktree"));
+  }
+  beforeWrite();
+  let lock;
+  const views = [];
+  const affected = new Map();
+  async function beforeCheckout(paths) {
+    beforeWrite();
+    if (hasExternalWriteUnder("", workspace.generation)) throw new Error(tr("git.workspaceBusy"));
+    // 在切换磁盘内容期间阻止其他文件操作，等待已经开始的加载结束。
+    lock = acquireExternalWritePath("", workspace.generation);
+    await awaitPendingFileLoads(workspace, "");
+    const candidates = gitEditorPaths(workspace);
+    const editorPaths = await gitDiskEditorPaths(paths, workspace);
+    for (const [path, { same }] of editorPaths) {
+      for (const name of same) {
+        if (!candidates.has(name)) continue;
+        await awaitLatestStage(openFiles.get(name));
+        affected.set(name, path);
+        views.push(...captureOpenFileViews(name, path));
+      }
+    }
+    beforeWrite();
+  }
+  let result;
+  let deleted;
+  try {
+    try {
+      result = await checkout(state, { ...options, beforeWrite, beforeCheckout });
+    } catch (error) {
+      if (!error.published || !error.result?.paths) throw error;
+      result = error.result;
+      panel.writeError = gitActionError(error);
+    }
+    if (!isCurrentWorkspace(workspace) || !result.paths.length) return;
+    deleted = new Set(result.deleted);
+    for (const [name, path] of affected) {
+      // 极短的发布窗口中用户仍可能敲入内容，保留草稿让保存流程核对冲突。
+      if (openFiles.get(name)?.dirty || workspace.session.hasChange(name)) continue;
+      workspace.session.forgetBase(name);
+      removeFileState(name, { removed: deleted.has(path) });
+      if (workspaceModelPaths.delete(name)) monaco?.editor.getModel(getWorkspaceModelUri(name))?.dispose();
+    }
+  } finally {
+    if (lock) releaseExternalWritePath(lock);
+  }
+  options.onProgress({ phase: "refreshWorkspace" });
+  touchDirtyState();
+  if (!await refreshTree({ workspace })) throw new Error(tr("git.workspaceRefreshFailed"));
+  await restoreOpenFileViews(views.filter(view => !deleted.has(view.newPath)), workspace);
 }
 
 function toggleGitStage(file, kind) {
@@ -3524,12 +3806,15 @@ async function commitGitChanges() {
     }
     return oid;
   });
-  if (committed && gitPanel.value === panel) setStatus(tr("git.committed", { oid: committed.slice(0, 8) }), "Git");
+  if (committed && gitPanel.value === panel) {
+    setStatus(tr("git.committed", { oid: committed.slice(0, 8) }), "Git");
+  }
 }
 
 function selectGitBranch(ref) {
   const panel = gitPanel.value;
-  if (ref === panel.branchRef) return;
+  if (ref === panel.branchRef && !panel.onlyUnpushed) return;
+  panel.onlyUnpushed = false;
   panel.branchRef = ref;
   panel.commits = [];
   panel.revision = "";
@@ -3546,7 +3831,7 @@ async function loadGitCommits(more = false) {
   panel.historyError = "";
   try {
     const limit = more ? panel.commits.length + 50 : Math.max(panel.commits.length, 50);
-    const result = await panel.repository.listCommits({ ref: panel.branchRef, depth: limit + 1 });
+    const result = panel.onlyUnpushed ? panel.sync.unpushed : await panel.repository.listCommits({ ref: panel.branchRef, depth: limit + 1 });
     if (request !== gitLogSerial || gitPanel.value !== panel) return;
     const initialLoad = !panel.commits.length;
     panel.hasMore = result.length > limit;
@@ -3841,7 +4126,8 @@ function gitFormatNote(left, right) {
   return notes.join(" · ") || (left.format && right.format ? tr("git.sameText") : "");
 }
 
-const activeGitWorktree = computed(() => ["worktree", "staged"].includes(activeGitTab.value?.mode) ? activeGitTab.value.source.worktree : null);
+// 同一分支快进也会改变磁盘内容，所有使用工作区内容的比较都跟随状态快照刷新。
+const activeGitWorktree = computed(() => ["worktree", "staged", "disk", "draft"].includes(activeGitTab.value?.mode) ? activeGitTab.value.source.worktree : null);
 watch([activeGitTab, activeGitWorktree], async ([tab, worktree], _, onCleanup) => {
   if (!tab) return;
   let current = true;
@@ -5794,7 +6080,7 @@ async function deleteNode(node) {
       await markNodeDeleted(node, workspace);
       return;
     }
-    if (hasExternalWriteUnder(node.path, workspace.generation)) throw new Error(`File operation is already in progress: ${node.path}`);
+    if (hasExternalWriteOverlap(node.path, workspace.generation)) throw new Error(`File operation is already in progress: ${node.path}`);
     const operationKey = acquireExternalWritePath(node.path, workspace.generation);
     try {
       await awaitPendingFileLoads(workspace, node.path);
@@ -5817,7 +6103,7 @@ async function deleteNode(node) {
 }
 
 async function discardMemoryOnlyNode(node, workspace) {
-  if (hasExternalWriteUnder(node.path, workspace.generation)) throw new Error(`File operation is already in progress: ${node.path}`);
+  if (hasExternalWriteOverlap(node.path, workspace.generation)) throw new Error(`File operation is already in progress: ${node.path}`);
   const operationKey = acquireExternalWritePath(node.path, workspace.generation);
   try {
     await awaitPendingFileLoads(workspace, node.path);
@@ -8239,7 +8525,7 @@ function hasUnsavedFiles() {
 }
 
 function shouldConfirmLeaveEditor() {
-  return hasUnsavedFiles() || hasActiveSshSessions() || hasRunningSftpTasks() || localExecutor.state.tasks.some((task) => !isLocalTaskFinished(task));
+  return ["pull", "switchBranch"].includes(gitPanel.value?.writing?.kind) || hasUnsavedFiles() || hasActiveSshSessions() || hasRunningSftpTasks() || localExecutor.state.tasks.some((task) => !isLocalTaskFinished(task));
 }
 
 function hasRunningSftpTasks() {
@@ -8328,6 +8614,9 @@ function normalizeSettings(value = {}) {
   const git = {
     name: typeof savedSettings.git?.name === "string" ? savedSettings.git.name : "",
     email: typeof savedSettings.git?.email === "string" ? savedSettings.git.email : "",
+    credentials: Array.isArray(savedSettings.git?.credentials) ? savedSettings.git.credentials.filter(Boolean).map(item => ({
+      host: String(item.host || "").trim(), username: String(item.username || "").trim(), token: String(item.token || "").trim(),
+    })) : [],
   };
   if (shortcuts.aiComplete === LEGACY_AI_COMPLETE_SHORTCUT) shortcuts.aiComplete = vscodeShortcuts.aiComplete;
   if (shortcuts.foldAll === LEGACY_FOLD_ALL_SHORTCUT) shortcuts.foldAll = vscodeShortcuts.foldAll;
@@ -10867,6 +11156,19 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .git-sections, .code-editor-view .git-branch-panel, .code-editor-view .git-worktree { display: flex; min-height: 0; flex-direction: column; }
 .code-editor-view .git-sections, .code-editor-view .git-branch-panel { flex: 1; overflow: hidden; }
 .code-editor-view .git-status-panel { flex: 0 1 auto; max-height: 56%; min-height: 0; overflow: auto; }
+.code-editor-view .git-remote-toolbar { display: flex; gap: 3px; padding: 4px 8px; flex-wrap: wrap; }
+.code-editor-view .git-remote-toolbar button { display: flex; align-items: center; gap: 4px; padding: 4px; border: 0; background: transparent; font-size: 12px; white-space: nowrap; }
+.code-editor-view .git-remote-toolbar button:first-child { flex: 1; min-width: 70px; }
+.code-editor-view .git-remote-toolbar .name { overflow: hidden; text-overflow: ellipsis; }
+.code-editor-view .git-remote-toolbar button:hover:enabled, .code-editor-view .git-remote-toolbar button[aria-pressed="true"] { background: var(--button-hover); }
+.code-editor-view .git-remote-toolbar button:disabled:not(:first-child) { opacity: .55; }
+.code-editor-view .git-remote-details { padding: 0 12px 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.code-editor-view .git-remote-details summary { cursor: pointer; }
+.code-editor-view .git-remote-details > :not(summary) { margin-top: 6px; }
+.code-editor-view .git-credential input { min-width: 0; }
+.code-editor-view .git-remote-details small { display: block; font-size: 12px; }
+.code-editor-view .git-credential { padding-top: 6px; border-top: 1px solid var(--border); }
+.code-editor-view .git-history-heading .git-inline-action { margin-left: auto; flex-shrink: 0; }
 .code-editor-view .git-header-content { flex: 1; min-width: 0; display: grid; align-items: center; }
 .code-editor-view .git-header-content > * { grid-area: 1 / 1; min-width: 0; }
 .code-editor-view .git-header-content .panel-title[aria-hidden="true"] { visibility: hidden; }
@@ -10898,7 +11200,7 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .git-unavailable-row small { flex-shrink: 0; }
 .code-editor-view .git-branch-list { max-height: 35%; }
 .code-editor-view .git-branch-row { padding-inline: 14px; font-size: 13px; }
-.code-editor-view .git-branch-row[aria-pressed="true"] { background: var(--button-hover); }
+.code-editor-view .git-branch-list .git-list-row { grid-template-columns: minmax(0, 1fr) auto; }
 .code-editor-view .git-branch-row small { margin-left: auto; color: var(--muted); font-size: 11px; }
 .code-editor-view .git-history-heading { display: flex; flex: none; align-items: baseline; gap: 8px; margin: 0; padding: 6px 12px; border-top: 1px solid var(--border); font-size: 12px; font-weight: 600; }
 .code-editor-view .git-history-heading span { overflow: hidden; color: var(--muted); font-weight: 400; text-overflow: ellipsis; white-space: nowrap; }
@@ -10949,6 +11251,7 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .git-editor-revisions { flex-shrink: 0; }
 .code-editor-view .git-editor-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 @media (hover: none) {
+  .code-editor-view .git-branch-list .git-row-action { width: 32px; height: 34px; }
   .code-editor-view .git-row-action { opacity: 1; }
   .code-editor-view .git-change-row { grid-template-columns: 28px minmax(0, 1fr) auto 32px; min-height: 34px; }
   .code-editor-view .git-change-row .git-row-action { width: 32px; height: 32px; }

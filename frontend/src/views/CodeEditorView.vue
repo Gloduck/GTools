@@ -1399,18 +1399,12 @@ const TreeList = defineComponent({
         h("span", { class: ["chevron", "codicon", node.kind === "directory" ? (collapsed ? "codicon-chevron-right" : "codicon-chevron-down") : ""] }),
         h("span", { class: ["icon", "codicon", getTreeIconClass(node, collapsed)] }),
         h("span", { class: "name" }, node.name),
-        isDirtyTreeNode(node, props.dirtyPaths) ? h("span", { class: "tree-dirty" }, "•") : null,
+        props.dirtyPaths.has(node.path) ? h("span", { class: "tree-dirty" }, "•") : null,
       ]);
       return h("li", { key: node.path }, [row, node.kind === "directory" && node.children.length && !collapsed ? h(TreeList, { nodes: node.children, depth: props.depth + 1, activePath: props.activePath, collapsedPaths: props.collapsedPaths, dirtyPaths: props.dirtyPaths, onOpenFile: (file) => emit("open-file", file), onToggleDir: (path) => emit("toggle-dir", path), onContextNode: (event, item) => emit("context-node", event, item) }) : null]);
     }));
   },
 });
-
-function isDirtyTreeNode(node, dirtyPaths) {
-  if (!dirtyPaths) return false;
-  if (node.kind === "file") return dirtyPaths.has(node.path);
-  return Array.from(dirtyPaths).some((path) => path.startsWith(`${node.path}/`));
-}
 
 const editorHost = ref(null);
 const diffHost = ref(null);
@@ -1696,9 +1690,17 @@ const canResetAiConversation = computed(() => Boolean(aiPrompt.value.trim() || a
 const aiHistoryGroups = computed(() => groupAiSessionDrawerItems(aiSessions
   .filter((session) => matchesAiHistoryQuery(session, aiHistoryQuery.value))
   .sort((left, right) => right.updatedAt - left.updatedAt)));
-const tree = computed(() => {
+// Monaco 也会直接修改原始文件对象。只在待合并的文件发生变化时通知文件树。
+const pendingTreeFiles = computed((previous) => {
   dirtyRevision.value;
-  return mergePendingFilesIntoTree(diskTree.value, Array.from(openFiles.values()).filter((file) => file.isNew || file.deleted));
+  const files = Array.from(openFiles.values()).filter((file) => file.isNew || file.deleted);
+  return previous?.length === files.length && files.every((file, index) => file === previous[index]) ? previous : files;
+});
+const tree = computed(() => {
+  const nodes = cloneTreeDirectories(diskTree.value);
+  for (const file of pendingTreeFiles.value) upsertPendingFileNode(nodes, file);
+  sortTreeNodes(nodes, new Intl.Collator(getCurrentLocale(), { sensitivity: "base" }));
+  return nodes;
 });
 
 const openFileList = computed(() => {
@@ -1714,9 +1716,19 @@ const selectedChangeFiles = computed(() => {
   return dirtyFiles.value.filter((file) => selectedChangePaths.has(file.path));
 });
 const allChangesSelected = computed(() => dirtyFiles.value.length > 0 && dirtyFiles.value.every((file) => selectedChangePaths.has(file.path)));
-const dirtyPathSet = computed(() => {
-  dirtyRevision.value;
-  return new Set(dirtyFiles.value.map((file) => file.path));
+const dirtyPathSet = computed((previous) => {
+  // 文件和父目录共用一份标记，连续输入时复用未变化的集合。
+  const paths = new Set();
+  for (const file of dirtyFiles.value) {
+    let path = file.path;
+    while (path && !paths.has(path)) {
+      paths.add(path);
+      path = getParentFilePath(path);
+    }
+  }
+  if (previous?.size !== paths.size) return paths;
+  for (const path of paths) if (!previous.has(path)) return paths;
+  return previous;
 });
 const activeFile = computed(() => {
   dirtyRevision.value;
@@ -4800,11 +4812,10 @@ function disposeWorkspaceModels({ force = false } = {}) {
   });
 }
 
-function mergePendingFilesIntoTree(nodes, pendingFiles) {
-  const cloned = nodes.map((node) => ({ ...node, children: node.children ? mergePendingFilesIntoTree(node.children, []) : [] }));
-  pendingFiles.forEach((file) => upsertPendingFileNode(cloned, file));
-  sortTreeNodes(cloned);
-  return cloned;
+function cloneTreeDirectories(nodes) {
+  return nodes.map((node) => node.kind === "directory"
+    ? { ...node, children: cloneTreeDirectories(node.children) }
+    : node);
 }
 
 function upsertPendingFileNode(nodes, file) {
@@ -4822,15 +4833,21 @@ function upsertPendingFileNode(nodes, file) {
     current = directory.children;
     basePath = path;
   }
-  const existing = current.find((node) => node.path === file.path);
-  const pendingNode = { name, path: file.path, parentPath: parts.join("/"), kind: "file", size: file.size || 0, mimeType: file.mimeType || getMimeType(file.path), version: file.version ?? null, children: [] };
-  if (existing) Object.assign(existing, pendingNode);
+  const index = current.findIndex((node) => node.path === file.path);
+  // 内容变化不会重建目录，暂存文件的元数据按需从当前文件读取。
+  const pendingNode = {
+    name, path: file.path, parentPath: parts.join("/"), kind: "file", children: [],
+    get size() { return file.size || 0; },
+    get mimeType() { return file.mimeType || getMimeType(file.path); },
+    get version() { return file.version ?? null; },
+  };
+  if (index !== -1) current[index] = pendingNode;
   else current.push(pendingNode);
 }
 
-function sortTreeNodes(nodes) {
-  nodes.sort((a, b) => a.kind !== b.kind ? (a.kind === "directory" ? -1 : 1) : a.name.localeCompare(b.name, getCurrentLocale(), { sensitivity: "base" }));
-  nodes.forEach((node) => { if (node.children?.length) sortTreeNodes(node.children); });
+function sortTreeNodes(nodes, collator) {
+  nodes.sort((a, b) => a.kind !== b.kind ? (a.kind === "directory" ? -1 : 1) : collator.compare(a.name, b.name));
+  nodes.forEach((node) => { if (node.children?.length) sortTreeNodes(node.children, collator); });
 }
 
 async function readDirectory(basePath, state = { count: 0 }, sourceFileSystem = fileSession.value.fileSystem) {
@@ -4853,7 +4870,6 @@ async function readDirectory(basePath, state = { count: 0 }, sourceFileSystem = 
     if (entry.kind === "directory") node.children = await readDirectory(entry.path, state, sourceFileSystem);
     nodes.push(node);
   }
-  sortTreeNodes(nodes);
   return nodes;
 }
 

@@ -14,6 +14,37 @@ test.beforeEach(async ({page}) => {
     await expect(treeRow(page, 'alpha.txt')).toBeVisible();
 });
 
+test('连续编辑只更新文件和父目录的未保存标记，不重复排序文件树', async ({page}) => {
+    await expandDirectory(page, 'docs');
+    const file = treeRow(page, 'docs/nested.txt');
+    const directory = treeRow(page, 'docs');
+    await file.click();
+    await expect(page.locator('.tab[title="docs/nested.txt"]')).toBeVisible();
+    await page.evaluate(() => {
+        const sort = Array.prototype.sort;
+        window.treeSorts = 0;
+        Array.prototype.sort = function (...args) {
+            if (this.some(node => node?.kind === 'directory' && node.path === 'docs')) window.treeSorts++;
+            return sort.apply(this, args);
+        };
+        window.restoreSort = () => { Array.prototype.sort = sort; };
+    });
+    try {
+        for (const text of ['draft', 'draft updated', 'nested']) {
+            await page.evaluate(value => {
+                const model = window.monaco.editor.getModels().find(item => item.uri.path.endsWith('/docs/nested.txt'));
+                model.setValue(value);
+            }, text);
+            const count = text === 'nested' ? 0 : 1;
+            await expect(file.locator('.tree-dirty')).toHaveCount(count);
+            await expect(directory.locator('.tree-dirty')).toHaveCount(count);
+        }
+        expect(await page.evaluate(() => window.treeSorts)).toBe(0);
+    } finally {
+        await page.evaluate(() => window.restoreSort());
+    }
+});
+
 test('文件树立即重命名、复制和移动文件，并更新已打开标签页', async ({page}) => {
     await treeRow(page, 'alpha.txt').click();
     await expect(page.locator('.tab[title="alpha.txt"]')).toBeVisible();

@@ -1,4 +1,4 @@
-const MARKDOWN_STYLE = `<style data-markdown-renderer>
+const MARKDOWN_STYLE = `
 .markdown-rendered { color: inherit; font: inherit; line-height: 1.55; overflow-wrap: anywhere; word-break: normal; }
 .markdown-rendered > * { margin: 0 0 0.75em; }
 .markdown-rendered > *:last-child { margin-bottom: 0; }
@@ -38,12 +38,14 @@ const MARKDOWN_STYLE = `<style data-markdown-renderer>
 .markdown-rendered tr:nth-child(2n) td { background: rgba(127, 127, 127, 0.08); }
 .markdown-rendered .task-list-item { list-style: none; }
 .markdown-rendered .task-list-item input { margin: 0 0.35em 0 -1.3em; vertical-align: middle; }
-</style>`;
+`;
 const BLACKLISTED_HTML_TAGS = new Set(['script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'link', 'meta', 'base']);
 const URL_HTML_ATTRIBUTES = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'cite', 'background']);
 
-function renderMarkdown(content) {
-    return `${MARKDOWN_STYLE}<div class="markdown-rendered">${renderMarkdownContent(content)}</div>`;
+function renderMarkdown(content, { includeStyle = true } = {}) {
+    // 独立预览默认携带样式，聊天列表由外层统一加载。
+    const style = includeStyle ? `<style data-markdown-renderer>${MARKDOWN_STYLE}</style>` : '';
+    return `${style}<div class="markdown-rendered">${renderMarkdownContent(content)}</div>`;
 }
 
 function renderMarkdownContent(content) {
@@ -375,6 +377,7 @@ function escapeAttribute(value) {
 }
 
 const MarkdownUtils = {
+    style: MARKDOWN_STYLE,
     renderMarkdown,
     escapeHtml,
 };

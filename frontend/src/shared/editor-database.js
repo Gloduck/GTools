@@ -17,14 +17,13 @@ export class EditorDatabase {
     return records.sort((left, right) => Number(right.updatedAt || 0) - Number(left.updatedAt || 0));
   }
 
-  async replaceAiSessions(records) {
+  async updateAiSession(id, record) {
     const database = await this.open();
     const transaction = database.transaction(AI_SESSION_STORE_NAME, "readwrite");
-    const completed = waitForTransaction(transaction);
     const store = transaction.objectStore(AI_SESSION_STORE_NAME);
-    store.clear();
-    records.forEach((record) => store.put(record));
-    await completed;
+    if (record === null) store.delete(id);
+    else store.put(record);
+    await waitForTransaction(transaction);
   }
 
   async listRecentWorkspaces() {
@@ -96,6 +95,52 @@ export class EditorDatabase {
     const database = await this.databasePromise;
     database.close();
     this.databasePromise = null;
+  }
+}
+
+// 每个会话独立计时和排队，只在实际写入时生成快照。
+export class AiSessionWriter {
+  constructor(database, serialize) {
+    this.database = database;
+    this.serialize = serialize;
+    this.pending = new Map();
+  }
+
+  schedule(id, session, delay = 200) {
+    const change = this.pending.get(id) || { version: 0, timer: null, task: null, immediate: false };
+    change.session = session;
+    change.version++;
+    this.pending.set(id, change);
+    if (!delay) return this.flush(id);
+    if (!change.immediate && change.timer === null) change.timer = setTimeout(() => this.flush(id), delay);
+  }
+
+  flush(id) {
+    if (id === undefined) return Promise.all(Array.from(this.pending.keys(), key => this.flush(key)));
+    const change = this.pending.get(id);
+    if (!change) return Promise.resolve();
+    clearTimeout(change.timer);
+    change.timer = null;
+    change.immediate = true;
+    if (!change.task) change.task = Promise.resolve().then(() => this.write(id, change));
+    return change.task;
+  }
+
+  async write(id, change) {
+    // 等待事务期间如果又要求立即保存（包括删除），接着写入最新版本。
+    do {
+      const version = change.version;
+      change.immediate = false;
+      try {
+        const record = change.session === null ? null : this.serialize(change.session);
+        await this.database.updateAiSession(id, record);
+        if (version === change.version) this.pending.delete(id);
+      } catch (error) {
+        console.warn("Failed to save AI session", error);
+      }
+      if (version === change.version) break;
+    } while (change.immediate);
+    change.task = null;
   }
 }
 

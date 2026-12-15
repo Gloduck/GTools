@@ -373,15 +373,16 @@
           </div>
         </div>
         <div class="ai-chat">
+          <component is="style" data-markdown-renderer>{{ MarkdownUtils.style }}</component>
           <div ref="aiMessagesEl" class="ai-chat-messages" @scroll.passive="handleAiMessagesScroll" @wheel.passive="handleAiMessagesWheel" @load.capture="scrollAiMessagesToBottom()">
             <div v-if="aiMessages.length === 0" class="workspace-card">{{ tr('ai.empty') }}</div>
-            <article v-for="message in aiMessages" :key="message.id" class="ai-message" :class="`ai-message-${message.role}`">
+            <article v-for="message in visibleAiMessages" :key="message.id" class="ai-message" :class="`ai-message-${message.role}`">
               <template v-if="message.role === 'tool' && message.tool">
                 <button type="button" class="ai-tool-toggle" @click="message.expanded = !message.expanded">
                   <span>{{ tr('ai.role.tool') }} · {{ message.tool.name }} · {{ message.tool.pending ? tr('ai.toolRunning') : (message.tool.interrupted ? tr('ai.toolInterrupted') : message.tool.cancelled ? tr('ai.toolCancelled') : (message.tool.ok ? tr('ai.toolSuccess') : tr('ai.toolError'))) }} · {{ message.tool.batchIndex }}/{{ message.tool.batchSize }}</span>
                   <span class="codicon" :class="message.tool.pending ? 'codicon-loading codicon-modifier-spin' : (message.tool.cancelled ? 'codicon-circle-slash' : (message.expanded ? 'codicon-chevron-down' : 'codicon-chevron-right'))" aria-hidden="true"></span>
                 </button>
-                <div class="ai-message-content" v-html="renderMarkdown(message.content)"></div>
+                <div class="ai-message-content" v-html="renderAiMarkdown(message)"></div>
                 <button v-if="message.imagePreview" type="button" class="ai-image-result" :title="message.imagePreview.path" @click="openFileByPath(message.imagePreview.path)">
                   <img :src="message.imagePreview.objectUrl" :alt="message.imagePreview.path" />
                   <span>{{ message.imagePreview.path }}</span>
@@ -400,7 +401,7 @@
               <template v-else>
                 <strong>{{ tr(`ai.role.${message.role}`) }}</strong>
                 <div v-if="message.role === 'user'" class="ai-message-content ai-message-plain">{{ message.content }}</div>
-                <div v-else class="ai-message-content" v-html="renderMarkdown(message.content)"></div>
+                <div v-else class="ai-message-content" v-html="renderAiMarkdown(message)"></div>
               </template>
               <div v-if="message.sources?.length" class="ai-message-sources">
                 <strong>{{ tr('ai.webSearch.sources') }}</strong>
@@ -1178,7 +1179,7 @@
 
 <script setup>
 import { computed, defineComponent, h, markRaw, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowReactive, shallowRef, watch } from "vue";
-import { EditorDatabase } from "@/shared/editor-database.js";
+import { AiSessionWriter, EditorDatabase } from "@/shared/editor-database.js";
 import { createLocalExecutorSession } from "@/shared/local-executor/session.js";
 import { COMMAND_WHITELIST_TEMPLATES } from "@/shared/command-presets.js";
 import { normalizeCommandWhitelist, normalizeMainCommands, normalizeCommandApprovalSettings, getCommandApprovalReason } from "@/shared/command-whitelist.js";
@@ -1269,7 +1270,11 @@ const DEFAULT_SIDEBAR_WIDTH = 300;
 const PREVIEW_MIN_WIDTH = 280;
 const PREVIEW_MAX_WIDTH = 900;
 const DEFAULT_PREVIEW_WIDTH = 480;
-const AI_MESSAGES_BOTTOM_TOLERANCE_PX = 2;
+const AI_MESSAGES_SCROLL_TOLERANCE_PX = 2;
+const AI_MESSAGES_INITIAL_COUNT = 50;
+const AI_MESSAGES_PAGE_SIZE = 30;
+const AI_STREAM_RENDER_INTERVAL_MS = 50;
+const AI_STREAM_SAVE_INTERVAL_MS = 2000;
 const defaultSettings = { theme: "vs-dark", locale: "zh-CN", fontSize: 14, wordWrap: false, minimap: true, maxMemoryReadBytes: DEFAULT_MAX_MEMORY_READ_BYTES, maxMemoryWriteBytes: DEFAULT_MAX_MEMORY_WRITE_BYTES, shortcuts: { ...vscodeShortcuts }, git: { name: "", email: "", credentials: [] }, ai: { ...defaultAiSettings }, backend: { ...defaultBackendSettings }, ssh: { ...defaultSshSettings }, localExecutor: normalizeLocalExecutorSettings() };
 
 const AI_COMPLETION_MANUAL_PREFIX_CHARS = 500;
@@ -1330,7 +1335,6 @@ const languageOptions = [
 ].map(([id, label]) => ({ id, label, labelKey: id === "plaintext" ? "language.plaintext" : "" }));
 
 const aiReasoningEfforts = ["default", "low", "medium", "high", "xhigh", "max"];
-const renderMarkdown = MarkdownUtils.renderMarkdown;
 const PREVIEW_TYPES = Object.freeze({
   html: Object.freeze({ languages: Object.freeze(["html"]), labelKey: "preview.html" }),
   markdown: Object.freeze({ languages: Object.freeze(["markdown", "mdx"]), labelKey: "preview.markdown" }),
@@ -1570,6 +1574,7 @@ const screenWakeLockInterrupted = ref(false);
 
 function updateEditorVisibility() {
   editorVisible.value = document.visibilityState === "visible";
+  if (!editorVisible.value) void flushAiSessionChanges();
 }
 
 const shouldKeepScreenAwake = computed(() => screenWakeLockSupported && settings.ai.keepScreenAwake && editorVisible.value &&
@@ -1600,6 +1605,10 @@ watch(shouldKeepScreenAwake, async (needed, _, onCleanup) => {
 
 const aiInteractionRequests = new Map();
 const aiMessages = computed(() => activeAiSession.value?.messages || []);
+// 仅限制聊天区域的渲染范围，搜索、计数和模型输入仍读取完整会话。
+const aiVisibleMessageCount = ref(AI_MESSAGES_INITIAL_COUNT);
+const visibleAiMessages = computed(() => aiMessages.value.slice(-aiVisibleMessageCount.value));
+const aiMarkdownCache = new WeakMap();
 const aiAttachments = computed(() => activeAiSession.value?.pendingAttachments || aiSessionDraft.pendingAttachments);
 const aiSessionTitleInput = ref(null);
 const aiAttachmentInput = ref(null);
@@ -1610,20 +1619,17 @@ const aiSessionTitleEditing = ref(false);
 const aiSessionMenuVisible = ref(false);
 const aiHistoryVisible = ref(false);
 const aiHistoryQuery = ref("");
-const aiSessionFingerprints = new Map();
-let aiSessionsReady = false;
-let updatingAiSessionTimestamps = false;
-let aiSessionPersistTask = Promise.resolve();
-let aiSessionChangeTimer = null;
-let aiSessionPersistPending = false;
-let aiSessionPersisting = false;
+const aiSessionWriter = new AiSessionWriter(editorDatabase, serializeAiSession);
+const aiStreamFlushers = new Map();
 let aiSessionStorageClosed = false;
 let aiMessagesFollowOutput = true;
 const aiPrompt = computed({
   get: () => activeAiSession.value?.prompt ?? aiSessionDraft.prompt,
   set: (value) => {
-    if (activeAiSession.value) activeAiSession.value.prompt = value;
-    else aiSessionDraft.prompt = value;
+    const session = activeAiSession.value;
+    (session || aiSessionDraft).prompt = value;
+    // 未发送的草稿只影响当前页面的历史排序。
+    if (session) session.updatedAt = Date.now();
   },
 });
 const aiSessionAgentModel = computed({
@@ -1644,15 +1650,20 @@ const aiSessionReasoningEffort = computed({
 const aiSessionTitle = computed({
   get: () => activeAiSession.value?.title ?? aiSessionDraft.title,
   set: (value) => {
-    if (activeAiSession.value) activeAiSession.value.title = String(value || "");
-    else aiSessionDraft.title = String(value || "");
+    const session = activeAiSession.value;
+    (session || aiSessionDraft).title = String(value || "");
+    if (session) markAiSessionChanged(session);
   },
 });
 const aiSessionSaved = computed({
   get: () => Boolean(activeAiSession.value?.saved ?? aiSessionDraft.saved),
   set: (value) => {
-    if (activeAiSession.value) activeAiSession.value.saved = Boolean(value);
-    else aiSessionDraft.saved = Boolean(value);
+    const session = activeAiSession.value;
+    (session || aiSessionDraft).saved = Boolean(value);
+    if (!session) return;
+    session.updatedAt = Date.now();
+    aiStreamFlushers.get(session.id)?.();
+    void aiSessionWriter.schedule(session.id, session.saved ? session : null, 0);
   },
 });
 const aiSubmitting = computed(() => Boolean((activeAiSession.value || aiSessionDraft).agent.submission));
@@ -1746,9 +1757,21 @@ watch(currentLocale, (locale, previousLocale) => {
   document.documentElement.lang = locale;
   if (monaco) registerKeybindings();
 });
-watch(() => aiMessages.value.length, () => { nextTick(scrollAiMessagesToBottom); });
+watch(() => aiMessages.value.length, (length, previousLength) => {
+  if (length <= AI_MESSAGES_INITIAL_COUNT) aiVisibleMessageCount.value = AI_MESSAGES_INITIAL_COUNT;
+  else if (!aiMessagesFollowOutput) {
+    // 阅读历史时，新消息不能挤掉顶部已显示的内容。
+    aiVisibleMessageCount.value = Math.min(length, Math.max(AI_MESSAGES_INITIAL_COUNT, aiVisibleMessageCount.value + length - previousLength));
+  }
+  nextTick(scrollAiMessagesToBottom);
+});
+watch(() => activeView.value === "ai" && sidePanelVisible.value, (visible) => {
+  if (visible) nextTick(scrollAiMessagesToBottom);
+});
 watch(activeSshTerminalId, () => { nextTick(attachActiveSshTerminal); });
 watch(activeAiSessionId, () => {
+  aiVisibleMessageCount.value = AI_MESSAGES_INITIAL_COUNT;
+  aiMessagesFollowOutput = true;
   aiSessionTitleEditing.value = false;
   aiSessionMenuVisible.value = false;
   nextTick(() => {
@@ -1756,7 +1779,6 @@ watch(activeAiSessionId, () => {
     focusActiveAiInteraction();
   });
 });
-watch(aiSessions, scheduleAiSessionsChanged, { deep: true, flush: "post" });
 watch(searchMatchCase, () => { if (searchSearched.value && searchQuery.value.trim()) runGlobalSearch(); });
 watch(() => dirtyFiles.value.map((file) => file.path).join("\0"), pruneSelectedChangePaths);
 watch(previewPaneVisible, () => { nextTick(layoutVisibleEditors); });
@@ -1861,9 +1883,9 @@ onBeforeUnmount(() => {
   aiSessionDraft.agent.submission?.controller.abort();
   aiSessions.forEach((session) => stopAiSession(session));
   aiSessions.forEach((session) => session.titleAbortController?.abort());
-  flushAiSessionChanges();
+  const pendingWrites = flushAiSessionChanges();
   aiSessionStorageClosed = true;
-  void aiSessionPersistTask.then(() => editorDatabase.close()).catch((error) => console.warn("Failed to close AI session storage", error));
+  void pendingWrites.then(() => editorDatabase.close()).catch((error) => console.warn("Failed to close AI session storage", error));
   aiSessions.forEach((session) => disposeAiMessageResources(session.messages));
   closeAllSshSessions({ disposeTerminal: true });
   diffEditor.value?.setModel(null);
@@ -6392,19 +6414,13 @@ async function restoreSavedAiSessions() {
     const stored = await editorDatabase.listAiSessions();
     const sessions = stored.map(normalizeStoredAiSession).filter(Boolean);
     if (sessions.length) {
-      updatingAiSessionTimestamps = true;
       aiSessions.splice(0, aiSessions.length, ...sessions);
-      updatingAiSessionTimestamps = false;
       aiSessionSerial = Math.max(sessions.length, ...sessions.map((session) => getAiSessionSerialFromId(session.id)));
     }
-    // 数据库升级若被旧标签页阻塞，避免用尚未加载的空列表覆盖历史会话。
-    aiSessionsReady = true;
   } catch (error) {
     console.warn("Failed to load saved AI sessions", error);
   } finally {
     resetAiSessionDraft();
-    refreshAiSessionFingerprints();
-    queuePersistSavedAiSessions();
   }
 }
 
@@ -6458,85 +6474,22 @@ function normalizeAiSessionTimestamp(value) {
   return Number.isFinite(timestamp) && timestamp > 0 ? timestamp : Date.now();
 }
 
-function scheduleAiSessionsChanged() {
-  if (updatingAiSessionTimestamps || aiSessionStorageClosed || aiSessionChangeTimer !== null) return;
-  // 合并流式文字和草稿变更，避免每个增量都序列化整个会话历史。
-  aiSessionChangeTimer = window.setTimeout(() => {
-    aiSessionChangeTimer = null;
-    handleAiSessionsChanged();
-  }, 200);
+function markAiSessionChanged(session, delay) {
+  if (aiSessionStorageClosed) return;
+  session.updatedAt = Date.now();
+  if (session.saved) void aiSessionWriter.schedule(session.id, session, delay);
 }
 
 function flushAiSessionChanges() {
-  window.clearTimeout(aiSessionChangeTimer);
-  aiSessionChangeTimer = null;
-  if (!aiSessionStorageClosed) handleAiSessionsChanged();
-}
-
-function handleAiSessionsChanged() {
-  if (updatingAiSessionTimestamps || aiSessionStorageClosed) return;
-  const now = Date.now();
-  let changed = false;
-  updatingAiSessionTimestamps = true;
-  aiSessions.forEach((session) => {
-    const fingerprint = createAiSessionFingerprint(session);
-    if (aiSessionFingerprints.get(session.id) === fingerprint) return;
-    session.updatedAt = now;
-    aiSessionFingerprints.set(session.id, fingerprint);
-    changed = true;
-  });
-  Array.from(aiSessionFingerprints.keys()).forEach((id) => {
-    if (!aiSessions.some((session) => session.id === id)) {
-      aiSessionFingerprints.delete(id);
-      changed = true;
-    }
-  });
-  updatingAiSessionTimestamps = false;
-  if (changed) queuePersistSavedAiSessions();
-}
-
-function refreshAiSessionFingerprints() {
-  aiSessionFingerprints.clear();
-  aiSessions.forEach((session) => aiSessionFingerprints.set(session.id, createAiSessionFingerprint(session)));
-}
-
-function createAiSessionFingerprint(session) {
-  return JSON.stringify({ saved: session.saved, prompt: session.prompt, ...serializeAiSessionContent(session) });
-}
-
-function queuePersistSavedAiSessions() {
-  if (!aiSessionsReady || aiSessionStorageClosed) return;
-  aiSessionPersistPending = true;
-  if (aiSessionPersisting) return;
-  aiSessionPersisting = true;
-  aiSessionPersistTask = (async () => {
-    try {
-      // 写入期间的新变化只保存最新状态，不积压逐字快照。
-      while (aiSessionPersistPending) {
-        aiSessionPersistPending = false;
-        try {
-          await editorDatabase.replaceAiSessions(aiSessions.filter((session) => session.saved).map(serializeAiSession));
-        } catch (error) {
-          console.warn("Failed to save AI sessions", error);
-        }
-      }
-    } finally {
-      aiSessionPersisting = false;
-    }
-  })();
+  for (const flush of aiStreamFlushers.values()) flush();
+  return aiSessionWriter.flush();
 }
 
 function serializeAiSession(session) {
   return {
-    ...serializeAiSessionContent(session),
+    id: session.id,
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
-  };
-}
-
-function serializeAiSessionContent(session) {
-  return {
-    id: session.id,
     title: String(session.title || "").trim() || tr("ai.defaultSessionTitle", { count: aiSessions.indexOf(session) + 1 }),
     loadedDocuments: session.loadedDocuments.map(({source, content}) => ({source, content})),
     commandAuthorizations: JSON.parse(JSON.stringify(session.commandAuthorizations)),
@@ -6623,6 +6576,7 @@ function settleAiInteraction(session, result) {
       session.commandAuthorizations.push({type: 'command_confirmation', action: dialog.commandAction, ...decision});
       result = decision;
     }
+    if (dialog.mode === 'question' || dialog.commandAction) markAiSessionChanged(session);
   }
   aiInteractionRequests.delete(session.id);
   request.signal?.removeEventListener("abort", request.abortHandler);
@@ -6640,7 +6594,9 @@ function createAiSessionAndActivate() {
 
 function normalizeActiveAiSessionTitle() {
   if (activeAiSession.value) {
-    activeAiSession.value.title = activeAiSession.value.title.trim() || tr("ai.defaultSessionTitle", { count: aiSessions.indexOf(activeAiSession.value) + 1 });
+    const session = activeAiSession.value;
+    const title = session.title.trim() || tr("ai.defaultSessionTitle", { count: aiSessions.indexOf(session) + 1 });
+    if (title !== session.title) aiSessionTitle.value = title;
   } else {
     aiSessionDraft.title = aiSessionDraft.title.trim();
   }
@@ -6757,6 +6713,7 @@ async function generateAiSessionTitle() {
     const title = normalizeGeneratedAiSessionTitle(getResponseText(response));
     if (!title) throw new Error(tr("ai.error.emptySessionName"));
     session.title = title;
+    markAiSessionChanged(session);
     setStatus(tr("ai.sessionNameGenerated"), title);
   } catch (error) {
     if (error.name !== "AbortError") {
@@ -6768,7 +6725,7 @@ async function generateAiSessionTitle() {
       session.titleBusy = false;
       session.titleAbortController = null;
     }
-    flushAiSessionChanges();
+    void aiSessionWriter.flush(session.id);
   }
 }
 
@@ -6808,6 +6765,7 @@ async function deleteAiSessionById(id) {
   if (session.busy || session.titleBusy || session.agent.submission) return;
   disposeAiMessageResources(session.messages);
   aiSessions.splice(index, 1);
+  if (session.saved) void aiSessionWriter.schedule(id, null, 0);
   if (activeAiSessionId.value === id) {
     activeAiSessionId.value = aiSessions[Math.min(index, aiSessions.length - 1)]?.id || "";
     if (!activeAiSessionId.value) resetAiSessionDraft();
@@ -6817,9 +6775,10 @@ async function deleteAiSessionById(id) {
   setStatus(tr("ai.sessionDeleted"), "");
 }
 
-function addAiMessage(role, content, meta = {}, session = getActiveAiSession()) {
+function addAiMessage(role, content, meta = {}, session = getActiveAiSession(), delay) {
   if (role === 'user') session.commandAuthorizations.push({type: 'user_message', content: String(content || '')});
   session.messages.push(createAiMessage(role, content, meta));
+  markAiSessionChanged(session, delay);
   return session.messages.at(-1);
 }
 
@@ -6880,10 +6839,27 @@ function removeAiTouchedPath(path) {
   refreshAiTouchedFlags();
 }
 
-function handleAiMessagesScroll() {
+function renderAiMarkdown(message) {
+  const { content } = message;
+  const cached = aiMarkdownCache.get(message);
+  if (cached && cached.content === content) return cached.html;
+  const html = MarkdownUtils.renderMarkdown(content, { includeStyle: false });
+  aiMarkdownCache.set(message, { content, html });
+  return html;
+}
+
+async function handleAiMessagesScroll() {
   const element = aiMessagesEl.value;
-  if (!element) return;
-  aiMessagesFollowOutput = element.scrollHeight - element.scrollTop - element.clientHeight <= AI_MESSAGES_BOTTOM_TOLERANCE_PX;
+  if (!element?.clientHeight) return;
+  aiMessagesFollowOutput = element.scrollHeight - element.scrollTop - element.clientHeight <= AI_MESSAGES_SCROLL_TOLERANCE_PX;
+  if (aiMessagesFollowOutput || element.scrollTop > AI_MESSAGES_SCROLL_TOLERANCE_PX || aiVisibleMessageCount.value >= aiMessages.value.length) return;
+
+  // 按原首条消息的位置补偿高度，避免将同时到达的末尾输出也计入滚动距离。
+  const first = element.querySelector(".ai-message");
+  const top = first.getBoundingClientRect().top;
+  aiVisibleMessageCount.value = Math.min(aiMessages.value.length, aiVisibleMessageCount.value + AI_MESSAGES_PAGE_SIZE);
+  await nextTick();
+  if (element.contains(first)) element.scrollTop += first.getBoundingClientRect().top - top;
 }
 
 function handleAiMessagesWheel(event) {
@@ -7192,7 +7168,8 @@ async function sendAiPrompt() {
       state.submission = null;
       resetAiSessionDraft();
     }
-    const message = addAiMessage("user", formatAiUserMessage(prompt, attachments), {}, session);
+    aiStreamFlushers.get(session.id)?.();
+    const message = addAiMessage("user", formatAiUserMessage(prompt, attachments), {}, session, 0);
     const agent = session.agent;
     agent.pending = [...agent.pending, { prompt, attachments, messageId: message.id,
       workspace: submission.workspace, model: submission.model, reasoningEffort: submission.reasoningEffort }];
@@ -7250,7 +7227,7 @@ async function drainAiSubmissions(session) {
       } finally {
         if (state.run === run) state.run = null;
         if (session.abortController === run.controller) session.abortController = null;
-        flushAiSessionChanges();
+        void aiSessionWriter.flush(session.id);
       }
       if (run.stopKind === "stop") {
         context = null;
@@ -7264,11 +7241,12 @@ async function drainAiSubmissions(session) {
     state.run = null;
     state.task = null;
     session.busy = false;
-    flushAiSessionChanges();
+    void aiSessionWriter.flush(session.id);
   }
 }
 
 function stopAiSession(session) {
+  aiStreamFlushers.get(session.id)?.();
   const state = session.agent;
   state.submission?.controller.abort();
   state.submission = null;
@@ -7286,7 +7264,7 @@ function stopAiTask() {
     aiSessionDraft.agent.submission?.controller.abort();
     aiSessionDraft.agent.submission = null;
   }
-  flushAiSessionChanges();
+  if (session) void aiSessionWriter.flush(session.id);
   void nextTick(scrollAiMessagesToBottom);
 }
 
@@ -7307,6 +7285,7 @@ function resetAiConversation() {
   session.touchedPaths.clear();
   session.contextUsage = null;
   session.title = tr("ai.defaultSessionTitle", { count: aiSessions.indexOf(session) + 1 });
+  markAiSessionChanged(session, 0);
   refreshAiTouchedFlags();
   touchDirtyState();
   setStatus(tr("ai.conversationReset"), "");
@@ -7342,6 +7321,7 @@ async function compressAiContext() {
     if (!summary) throw new Error("Empty compressed context");
     disposeAiMessageResources(session.messages);
     session.messages.splice(0, session.messages.length, createAiMessage("assistant", `# ${tr("ai.contextSummaryTitle")}\n\n${summary}`));
+    markAiSessionChanged(session);
     await nextTick();
     setStatus(tr("ai.contextCompressed"), `${beforeLength} -> ${formatAiUsage(session.contextUsage)}`);
   } catch (error) {
@@ -7356,7 +7336,7 @@ async function compressAiContext() {
       session.busy = false;
       session.abortController = null;
     }
-    flushAiSessionChanges();
+    void aiSessionWriter.flush(session.id);
   }
 }
 
@@ -7366,30 +7346,57 @@ function getResponseSources(response) {
 
 async function requestAiAgentResponse(request, session, run) {
   let message = null;
-  const display = (output) => {
-    throwIfAiAborted(request.signal);
-    if (session.agent.run !== run) throw createAiAbortError();
-    assertCurrentWorkspace(run.workspace);
+  let pendingOutput = null, timer = null, nextDisplayAt = 0;
+  // 每个事件都带有完整快照。首帧立即展示，后续只渲染间隔内的最后一帧。
+  const flush = () => {
+    clearTimeout(timer);
+    timer = null;
+    const output = pendingOutput;
+    pendingOutput = null;
+    if (!output || session.agent.run !== run || aiSessionStorageClosed) return;
+    nextDisplayAt = performance.now() + AI_STREAM_RENDER_INTERVAL_MS;
     const text = getResponseText({ output });
     const sources = getResponseSources({ output });
     if (!text && !sources.length) {
-      if (message) session.messages.splice(session.messages.indexOf(message), 1);
+      if (!message) return;
+      session.messages.splice(session.messages.indexOf(message), 1);
       message = null;
-      return;
+      markAiSessionChanged(session, AI_STREAM_SAVE_INTERVAL_MS);
+    } else if (!message) {
+      message = addAiMessage("assistant", text, { sources }, session, AI_STREAM_SAVE_INTERVAL_MS);
+    } else {
+      Object.assign(message, { content: text, sources });
+      markAiSessionChanged(session, AI_STREAM_SAVE_INTERVAL_MS);
     }
-    if (!message) message = addAiMessage("assistant", text, { sources }, session);
-    else Object.assign(message, { content: text, sources });
     void nextTick(() => { if (activeAiSession.value === session) scrollAiMessagesToBottom(); });
   };
+  const onEvent = (event) => {
+    throwIfAiAborted(request.signal);
+    if (session.agent.run !== run) throw createAiAbortError();
+    assertCurrentWorkspace(run.workspace);
+    if (event.type === "reset") {
+      pendingOutput = [];
+      flush();
+      nextDisplayAt = 0;
+    } else if (event.type === "output") {
+      pendingOutput = event.output;
+      const delay = nextDisplayAt - performance.now();
+      if (delay <= 0) flush();
+      else if (timer === null) timer = setTimeout(flush, delay);
+    }
+  };
+  aiStreamFlushers.set(session.id, flush);
   try {
-    return await aiClient.respond({ ...request, onEvent: (event) => {
-      if (event.type === "reset") display([]);
-      else if (event.type === "output") display(event.output);
-    } });
+    const response = await aiClient.respond({ ...request, onEvent });
+    flush();
+    return response;
   } catch (error) {
+    flush();
     // 中断中的响应没有续接令牌，只把已经展示的文字记入尚未消费的输入。
     if (message?.content) run.context.input.push({ role: "assistant", content: message.content });
     throw error;
+  } finally {
+    aiStreamFlushers.delete(session.id);
   }
 }
 
@@ -7407,7 +7414,7 @@ function interruptedAiOutputResult(entry) {
   return interruptedAiToolResult(entry.started);
 }
 
-function recordAiToolResult(entry, result, input) {
+function recordAiToolResult(entry, result, input, session) {
   if (entry.result) return;
   // 跨轮对话读取摘要，命令被拒绝或中断时也要保留本次调用的用途。
   if (entry.call.name === "execute_ssh_command" || entry.call.name === "execute_executor_command") {
@@ -7416,6 +7423,7 @@ function recordAiToolResult(entry, result, input) {
   }
   entry.result = result;
   completeAiToolMessage(entry.message, result);
+  markAiSessionChanged(session);
   if (entry.call.type === "tool_call") input.push({ type: "tool_result", callId: entry.call.id, output: result });
 }
 
@@ -7474,11 +7482,11 @@ async function runAiAgent(run, session, runConfig) {
               result = { ok: false, summary: tr("ai.error.unsupportedOutput", { type: entry.call.name || entry.call.type }) };
           }
           // 工具真实返回的结果优先于打断标记，不能把已完成写入改成“已取消”。
-          recordAiToolResult(entry, result, context.input);
+          recordAiToolResult(entry, result, context.input, session);
         } catch (error) {
           const result = error.name === "AbortError" || signal.aborted ? interruptedAiOutputResult(entry)
             : { ok: false, summary: error.message || String(error) };
-          recordAiToolResult(entry, result, context.input);
+          recordAiToolResult(entry, result, context.input, session);
           throw error;
         }
         throwIfAiAborted(signal);
@@ -7486,7 +7494,7 @@ async function runAiAgent(run, session, runConfig) {
         if (activeAiSession.value === session) scrollAiMessagesToBottom();
       }
     } finally {
-      entries.forEach((entry) => { if (!entry.result) recordAiToolResult(entry, interruptedAiOutputResult(entry), context.input); });
+      entries.forEach((entry) => { if (!entry.result) recordAiToolResult(entry, interruptedAiOutputResult(entry), context.input, session); });
       if (imageInputs.length) context.input.push(buildImageInputMessage(imageInputs));
     }
     if (!outputCalls.some((call) => call.type === "tool_call")) return;
@@ -8992,6 +9000,7 @@ async function aiToolLoadDocuments({sources, encoding = "utf-8"}, session, signa
   const snapshots = new Map(session.loadedDocuments.map((doc) => [doc.source, doc]));
   for (const doc of documents) snapshots.set(doc.source, doc);
   session.loadedDocuments = Array.from(snapshots.values());
+  if (documents.length) markAiSessionChanged(session);
   return {ok: documents.length > 0, summary: tr("ai.summary.loadedDocuments", {count: documents.length, failed: errors.length}), documents, errors};
 }
 
@@ -11021,7 +11030,7 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .ai-history-delete { width: 28px; height: 28px; margin-right: 8px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
 .code-editor-view .ai-history-delete:hover:not(:disabled) { border-color: var(--border); background: var(--panel-soft); color: #ffb3b3; }
 .code-editor-view .ai-chat { position: relative; display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; flex: 1; }
-.code-editor-view .ai-chat-messages { display: grid; align-content: start; gap: 10px; min-height: 0; overflow: hidden auto; overflow-anchor: none; padding: 0 12px 12px; }
+.code-editor-view .ai-chat-messages { display: grid; align-content: start; gap: 10px; min-height: 0; overflow: hidden auto; padding: 0 12px 12px; }
 .code-editor-view .ai-message { display: grid; min-width: 0; gap: 5px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 7px; background: var(--panel-soft); }
 .code-editor-view .ai-message strong { color: var(--accent-strong); font-size: 12px; }
 .code-editor-view .ai-message-user strong { color: var(--text); }

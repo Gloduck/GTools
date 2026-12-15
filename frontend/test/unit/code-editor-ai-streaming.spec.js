@@ -651,3 +651,183 @@ test('系统拒绝常亮时给出提示，AI 请求继续完成', async ({page})
     await complete(page, 0, {output: [assistantMessage('完成')]});
     await expect(hint).toBeHidden();
 });
+
+test('长会话初始显示 50 条，到顶追加 30 条并保持阅读位置，发送仍含全部历史', async ({page}) => {
+    let loadImage;
+    const imageReady = new Promise(resolve => { loadImage = resolve; });
+    await page.route('https://example.test/history.svg', async route => {
+        await imageReady;
+        await route.fulfill({contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="120"/>'});
+    });
+    await page.goto('/test/runtime-harness.html');
+    await page.evaluate(async () => {
+        const {EditorDatabase} = await import('/src/shared/editor-database.js');
+        const editor = new EditorDatabase();
+        const db = await editor.open();
+        const tx = db.transaction('aiSessions', 'readwrite');
+        const messages = Array.from({length: 96}, (_, i) => ({
+            id: 'msg-' + i, role: i % 2 ? 'assistant' : 'user', content: '历史内容-' + i + '。',
+        }));
+        messages[25].content += '![历史图片](https://example.test/history.svg)';
+        const store = tx.objectStore('aiSessions');
+        store.put({id: 'long', title: '长对话', messages, createdAt: 1, updatedAt: 2});
+        store.put({id: 'short', title: '短对话', messages: messages.slice(0, 2), createdAt: 1, updatedAt: 1});
+        await new Promise((resolve, reject) => {
+            tx.oncomplete = resolve;
+            tx.onabort = () => reject(tx.error);
+        });
+        await editor.close();
+    });
+    await openAi(page);
+    await switchSession(page, '长对话');
+    const chat = page.locator('.ai-chat-messages');
+    const messages = chat.locator('.ai-message');
+    await expect(messages).toHaveCount(50);
+    await expect(messages.first()).toContainText('历史内容-46。');
+    await expect(messages.last()).toContainText('历史内容-95。');
+    await expect.poll(() => chat.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2);
+    const anchor = await chat.evaluate(el => {
+        el.scrollTop = 0;
+        return el.querySelector('.ai-message').getBoundingClientRect().top;
+    });
+    await expect(messages).toHaveCount(80);
+    await expect(messages.first()).toContainText('历史内容-16。');
+    await expect.poll(() => messages.nth(30).evaluate((el, y) => Math.abs(el.getBoundingClientRect().top - y), anchor)).toBeLessThan(2);
+    loadImage();
+    await expect.poll(() => chat.locator('img').evaluate(el => el.naturalHeight)).toBe(120);
+    await expect.poll(() => messages.nth(30).evaluate((el, y) => Math.abs(el.getBoundingClientRect().top - y), anchor)).toBeLessThan(2);
+    await chat.evaluate(el => { el.scrollTop = 0; });
+    await expect(messages).toHaveCount(96);
+    await switchSession(page, '短对话');
+    await expect(messages).toHaveCount(2);
+    await switchSession(page, '长对话');
+    await expect(messages).toHaveCount(50);
+    await sendPrompt(page, '继续处理');
+    await expectRequestCount(page, 1);
+    const input = JSON.stringify((await requests(page))[0].body.input);
+    for (let i = 0; i < 96; i++) expect(input).toContain('历史内容-' + i + '。');
+    await complete(page, 0, {output: [toolCall('availability', 'get_tool_availability', {names: ['run_javascript']})]});
+    await expectRequestCount(page, 2);
+    await complete(page, 1, {output: [assistantMessage('工具已检查。')]});
+    await expectIdle(page);
+    const tool = chat.locator('.ai-message-tool');
+    await tool.locator('.ai-tool-toggle').click();
+    await expect(tool.locator('.ai-tool-details')).toContainText('run_javascript');
+    await tool.locator('.ai-tool-toggle').click();
+    await expect(tool.locator('.ai-tool-details')).toHaveCount(0);
+});
+
+test('聊天 Markdown 共用一份样式，旧消息不重复解析，流式分片每 50 毫秒合并并在结束时刷新', async ({page}) => {
+    await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+    await openAi(page);
+    await page.evaluate(async () => {
+        const {MarkdownUtils} = await import('/src/shared/markdown-utils.js');
+        const render = MarkdownUtils.renderMarkdown;
+        window.__parsedMessages = [];
+        MarkdownUtils.renderMarkdown = (content, options) => {
+            window.__parsedMessages.push(content);
+            return render(content, options);
+        };
+    });
+    const previous = '**保留的结论**';
+    await sendPrompt(page, '开始');
+    await expectRequestCount(page, 1);
+    await complete(page, 0, {output: [assistantMessage(previous)]});
+    await expectIdle(page);
+    await expect(page.locator('.ai-message-content .markdown-rendered strong')).toHaveText('保留的结论');
+    await sendPrompt(page, '继续');
+    await expectRequestCount(page, 2);
+    await page.clock.pauseAt(new Date('2026-01-01T01:00:00Z'));
+    const parsed = () => page.evaluate(() => window.__parsedMessages);
+    const answer = page.locator('.ai-message-assistant .ai-message-content').last();
+    await emit(page, 1, textDelta('新回答'));
+    await page.clock.runFor(50);
+    await expect(answer).toHaveText('新回答');
+    const before = (await parsed()).length;
+    for (let i = 0; i < 8; i++) await emit(page, 1, textDelta('字'));
+    await page.clock.runFor(49);
+    expect((await parsed()).length - before).toBeLessThanOrEqual(1);
+    await page.clock.runFor(1);
+    const partial = '新回答' + '字'.repeat(8);
+    await expect(answer).toHaveText(partial);
+    await emit(page, 1, textDelta('结尾'));
+    await complete(page, 1, {output: [assistantMessage(partial + '结尾')]});
+    await expectIdle(page);
+    await expect(answer).toHaveText(partial + '结尾');
+    await expect(page.locator('.ai-chat style[data-markdown-renderer]')).toHaveCount(1);
+    expect((await parsed()).filter(text => text === previous)).toHaveLength(1);
+});
+
+test('流式会话每两秒合并保存，隐藏和结束立即写入，删除不重写其他会话', async ({page}) => {
+    await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+    await openAi(page, 'text/event-stream', true);
+    const saved = () => page.evaluate(async () => {
+        const {EditorDatabase} = await import('/src/shared/editor-database.js');
+        const db = new EditorDatabase();
+        try { return await db.listAiSessions(); }
+        finally { await db.close(); }
+    });
+    await sendPrompt(page, '第一条会话');
+    await expectRequestCount(page, 1);
+    await complete(page, 0, {output: [assistantMessage('旧回答')]});
+    await expectIdle(page);
+    await expect.poll(async () => (await saved())[0]?.messages.at(-1)?.content).toBe('旧回答');
+    const [original] = await saved();
+    await page.getByRole('button', {name: '新建会话', exact: true}).click();
+    await sendPrompt(page, '第二条会话');
+    await expectRequestCount(page, 2);
+    await expect.poll(async () => (await saved()).length).toBe(2);
+    const current = (await saved()).find(row => row.id !== original.id);
+    expect(current.messages[0].content).toBe('第二条会话');
+    await page.clock.pauseAt(new Date('2026-01-01T01:00:00Z'));
+    await page.evaluate(() => {
+        window.__sessionOperations = [];
+        for (const method of ['clear', 'put', 'delete']) {
+            const original = IDBObjectStore.prototype[method];
+            IDBObjectStore.prototype[method] = function (...args) {
+                if (this.name === 'aiSessions') window.__sessionOperations.push([method, method === 'put' ? args[0].id : args[0]]);
+                return original.apply(this, args);
+            };
+        }
+    });
+    const operations = () => page.evaluate(() => window.__sessionOperations);
+    const lastContent = async () => (await saved()).find(row => row.id === current.id)?.messages.at(-1)?.content;
+    await emit(page, 1, textDelta('第一段'));
+    await page.clock.runFor(1100);
+    await emit(page, 1, textDelta('第二段'));
+    await page.clock.runFor(700);
+    expect(await operations()).toEqual([]);
+    await page.clock.runFor(300);
+    await expect.poll(lastContent).toBe('第一段第二段');
+    expect(await operations()).toEqual([['put', current.id]]);
+
+    // 暂停时钟后，隐藏与结束都必须保存仍在等待界面刷新的最后一段。
+    await emit(page, 1, textDelta('隐藏'));
+    await emit(page, 1, textDelta('前'));
+    await expect(page.locator('.ai-message-assistant .ai-message-content')).toHaveText('第一段第二段隐藏');
+    const visibility = value => page.evaluate(state => {
+        Object.defineProperty(document, 'visibilityState', {value: state, configurable: true});
+        document.dispatchEvent(new Event('visibilitychange'));
+    }, value);
+    await visibility('hidden');
+    await expect.poll(lastContent).toBe('第一段第二段隐藏前');
+    await visibility('visible');
+    const full = '第一段第二段隐藏前结束';
+    await emit(page, 1, textDelta('结束'));
+    await complete(page, 1, {output: [assistantMessage(full)]});
+    await expectIdle(page);
+    await expect.poll(lastContent).toBe(full);
+    const records = await saved();
+    expect(records.find(row => row.id === original.id)).toEqual(original);
+    const updated = records.find(row => row.id === current.id);
+    expect(Object.keys(updated).sort()).toEqual(['commandAuthorizations', 'createdAt', 'id', 'loadedDocuments', 'messages', 'title', 'updatedAt']);
+    const writes = await operations();
+    expect(writes.every(([method, id]) => method === 'put' && id === current.id)).toBe(true);
+
+    await page.clock.resume();
+    await page.getByRole('button', {name: '切换会话', exact: true}).click();
+    await page.locator('.ai-history-item').filter({hasText: original.title}).locator('.ai-history-delete').click();
+    await page.getByRole('dialog').locator('button.primary').click();
+    await expect.poll(saved).toEqual([updated]);
+    expect(await operations()).toEqual([...writes, ['delete', original.id]]);
+});

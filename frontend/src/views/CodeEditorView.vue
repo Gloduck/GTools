@@ -852,6 +852,9 @@
           <header class="preview-header">
             <span :title="previewPath">{{ tr(previewLabelKey) }} · {{ previewPath }}</span>
             <div class="preview-header-actions">
+              <button type="button" class="icon-button" :title="tr('preview.refresh')" :aria-label="tr('preview.refresh')" @click="updatePreviewContent({ force: true })">
+                <span class="codicon codicon-refresh" aria-hidden="true"></span>
+              </button>
               <button type="button" class="icon-button" :title="tr('preview.toggleViewport')" :aria-label="tr('preview.toggleViewport')" :aria-expanded="previewViewportControlsVisible" aria-controls="code-editor-preview-viewport" @click="previewViewportControlsVisible = !previewViewportControlsVisible">
                 <span class="codicon codicon-screen-full" aria-hidden="true"></span>
               </button>
@@ -1199,7 +1202,7 @@ import {
   normalizeFilePath,
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
-import { createPreviewSession, collectPreviewReferences, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
+import { createPreviewSession, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
 import { NetworkLimit } from "@/shared/network-limit.js";
 import { enableEditorPwa } from "@/shared/pwa-install.js";
@@ -1432,7 +1435,13 @@ const activePath = ref("");
 const activeDiffPath = ref("");
 const previewVisible = ref(false);
 const previewPageUrl = ref("");
-const previewSession = createPreviewSession([]);
+const previewSession = createPreviewSession({
+  readFile: readPreviewResource,
+  stat: statPreviewResource,
+  onNavigate: navigatePreviewDocument,
+  maxFiles: WORKSPACE_REFERENCE_FILE_LIMIT,
+  get maxBytes() { return fileSession.value?.fileSystem.policy.maxMemoryReadBytes; },
+});
 const previewCapture = ref(previewSession.getState().capture);
 const previewViewportHost = ref(null);
 const previewViewportControlsVisible = ref(false);
@@ -1451,7 +1460,6 @@ const previewPath = ref("");
 const previewUrlSuffix = ref("");
 const previewType = ref("");
 const dirtyRevision = ref(0);
-const previewContentRevision = ref(0);
 const activeView = ref("explorer");
 const localExecutor = createLocalExecutorSession();
 const localIsWindows = /Windows/i.test(navigator.userAgent);
@@ -1793,7 +1801,7 @@ watch([() => previewViewport.value.width, () => previewViewport.value.height], (
   }
 });
 watch([previewVisible, previewPath, previewUrlSuffix], () => { previewTargetSerial += 1; }, { flush: "sync" });
-watch([previewPaneVisible, previewPath, previewUrlSuffix, previewContentRevision, diskTree, currentLocale], () => { void updatePreviewContent(); });
+watch(diskTree, () => { void updatePreviewContent(); });
 watch(settings, () => {
   syncFileOperationPolicy();
   persistSettings();
@@ -1931,7 +1939,7 @@ function openPreview(file = activeTextFile.value) {
   previewUrlSuffix.value = "";
   previewType.value = type;
   previewVisible.value = true;
-  void nextTick(() => updatePreviewContent());
+  void updatePreviewContent({ force: true });
 }
 
 function closePreview(path = previewOwnerPath.value) {
@@ -1949,7 +1957,6 @@ function clearPreviewContent() {
 }
 
 function resetPreviewState(path = "") {
-  previewNavigationSerial += 1;
   if (path && previewOwnerPath.value !== path && previewPath.value !== path) return;
   previewRenderSerial += 1;
   previewVisible.value = false;
@@ -1969,7 +1976,6 @@ function layoutVisibleEditors() {
 }
 
 let previewRenderSerial = 0;
-let previewNavigationSerial = 0;
 let previewSyncSerial = 0;
 let previewTargetSerial = 0;
 let previewRenderPromise = Promise.resolve();
@@ -2013,9 +2019,13 @@ function selectPreviewViewport(value) {
   void applyPreviewViewport(value === "container" ? null : { width, height });
 }
 
-function updatePreviewContent() {
+function notifyPreviewFileChanged(path) {
+  if (previewSession.invalidateFile(path)) void updatePreviewContent({ paths: [path] });
+}
+
+function updatePreviewContent(options) {
   previewRenderError = "";
-  const pending = renderPreviewContent();
+  const pending = renderPreviewContent(options);
   const serial = previewRenderSerial;
   previewRenderPromise = pending;
   // 界面继续报告错误，AI 则等待原始 Promise，不能把渲染失败当成成功。
@@ -2027,7 +2037,7 @@ function updatePreviewContent() {
   });
 }
 
-async function renderPreviewContent() {
+async function renderPreviewContent({ force = false, paths } = {}) {
   const serial = ++previewRenderSerial;
   const workspace = captureWorkspace();
   const path = previewPath.value;
@@ -2038,100 +2048,79 @@ async function renderPreviewContent() {
   previewSyncSerial = serial;
   try {
     await nextTick();
-    if (serial !== previewRenderSerial || !isCurrentWorkspace(workspace)) return;
-    const file = await readPreviewFile(path);
-    const type = getPreviewType(file);
-    if (!type) throw new Error(`File is not previewable: ${path}`);
-    const files = await collectWorkspacePreviewFiles(path);
-    if (serial !== previewRenderSerial || !isCurrentWorkspace(workspace)) return;
-    previewType.value = type;
-    // 依赖文件修改也整体替换快照，模型中可能还有尚未暂存的最新文本。
-    await previewSession.setFiles(files);
-    if (serial !== previewRenderSerial || !isCurrentWorkspace(workspace)) return;
+    if (!isCurrentWorkspace(workspace) || previewPath.value !== path || previewUrlSuffix.value !== suffix) return;
+    if (!previewPaneVisible.value && !previewWindow.getClientCount()) return;
     const state = previewSession.getState();
-    if (state.path !== path || state.suffix !== suffix) await previewSession.open(path + suffix);
+    if (force || state.path !== path || state.suffix !== suffix) await previewSession.open(path + suffix);
+    else if (paths) await previewSession.notifyChanges(paths);
+    else await previewSession.checkChanges();
   } finally {
     if (previewSyncSerial === serial) previewSyncSerial = 0;
   }
 }
 
-async function collectWorkspacePreviewFiles(path) {
-  const files = [];
-  const visited = new Set();
-  const queue = [path];
-  let bytes = 0;
-  const budget = fileSession.value.fileSystem.policy.maxMemoryReadBytes;
-  for (const next of queue) {
-    if (visited.has(next)) continue;
-    visited.add(next);
-    if (visited.size > WORKSPACE_REFERENCE_FILE_LIMIT) throw new Error("Preview dependency file limit exceeded");
-    const node = openFiles.get(next) || findNodeByPath(tree.value, next);
-    if (next !== path && (!node || node.kind === "directory" || node.deleted)) continue;
-    const file = await readPreviewFile(next);
-    let content, mimeType;
-    if (file.fileType === "text") {
-      content = getPreviewFileContent(file);
-      mimeType = getPreviewMimeType(file);
-    } else {
-      content = getActiveBlobFile(file) || await fileSession.value.readBlob(next);
-      fileSession.value.fileSystem.policy.assertMemoryRead(next, content.size);
-      if (file.fileType === "image" && content.size > PREVIEW_INLINE_IMAGE_MAX_FILE_SIZE) continue;
-      mimeType = getMimeType(file.name, "") || content.type || file.mimeType || "application/octet-stream";
-    }
-    bytes += typeof content === "string" ? content.length * 2 : content.size;
-    if (bytes > budget) throw new Error("Preview dependencies exceed the configured memory read budget");
-    const entry = { path: next, mimeType, content };
-    files.push(entry);
-    queue.push(...await collectPreviewReferences(entry));
-  }
-  return files;
+// 预览只读取工作区可见文件，避免脚本通过构造路径读取隐藏目录和常见凭据文件。
+function previewResourceNode(path) {
+  if (path.split("/").some(part => shouldHideName(part) || part.startsWith("."))) return null;
+  if (/(?:^|\/)(?:env\.(?:ini|txt)|id_(?:rsa|ed25519)|[^/]+\.(?:key|pem|pfx|p12))$/i.test(path)) return null;
+  const file = openFiles.get(path);
+  if (file?.deleted) return null;
+  if (file?.dirty || file?.isNew) return file;
+  // 未改动的标签页可能仍持有旧的磁盘快照，以最新的文件树为准。
+  const node = findNodeByPath(diskTree.value, path);
+  return node?.kind === "file" ? node : null;
 }
 
-async function navigatePreviewDocument(path, suffix = "") {
-  const serial = ++previewNavigationSerial;
-  const workspace = rootHandle.value;
-  let normalized;
+async function statPreviewResource(path) {
+  const node = previewResourceNode(path);
+  if (!node) return null;
+  if (node.fileType === "text" && node.model) return { version: `${node.model.id}:${node.model.getVersionId()}:${node.language}` };
+  const blob = getActiveBlobFile(node);
+  if (blob) return { version: blob };
+  return node;
+}
+
+async function readPreviewResource(path) {
+  const file = previewResourceNode(path);
+  if (!file) return null;
+  const workspace = captureWorkspace();
+  if (file.fileType === "text" || (!file.fileType && isReadableTextEntry(file))) {
+    const language = openFiles.get(path)?.language || getLanguageId(file.name);
+    const content = file.model?.getValue() ?? await workspace.session.readText(path);
+    assertCurrentWorkspace(workspace);
+    return { content, mimeType: getPreviewMimeType({ language, name: file.name }) };
+  }
+  const content = getActiveBlobFile(file) || await workspace.session.readBlob(path);
+  assertCurrentWorkspace(workspace);
+  workspace.session.fileSystem.policy.assertMemoryRead(path, content.size);
+  return {
+    content,
+    mimeType: getMimeType(file.name, "") || content.type || file.mimeType || "application/octet-stream",
+    inline: !isImageEntry(file) || content.size <= PREVIEW_INLINE_IMAGE_MAX_FILE_SIZE,
+  };
+}
+
+function navigatePreviewDocument(path, suffix = "") {
   try {
-    normalized = normalizePreviewFilePath(path);
-    const file = await readPreviewFile(normalized);
-    if (serial !== previewNavigationSerial || workspace !== rootHandle.value) return;
-    const type = getPreviewType(file);
+    const normalized = normalizePreviewFilePath(path);
+    const file = previewResourceNode(normalized);
+    if (!file) throw new Error(`File not found: ${normalized}`);
+    const language = openFiles.get(normalized)?.language || getLanguageId(file.name);
+    const type = getPreviewType({ language, content: "" });
     if (!type) throw new Error(`File is not previewable: ${normalized}`);
-    const normalizedSuffix = /^[?#]/.test(String(suffix || "")) ? String(suffix) : "";
-    const unchanged = previewPath.value === normalized && previewUrlSuffix.value === normalizedSuffix && previewType.value === type;
-    previewSyncSerial = ++previewRenderSerial;
     previewPath.value = normalized;
-    previewUrlSuffix.value = normalizedSuffix;
+    previewUrlSuffix.value = /^[?#]/.test(String(suffix || "")) ? String(suffix) : "";
     previewType.value = type;
-    if (unchanged) void updatePreviewContent();
+    void updatePreviewContent({ force: true });
   } catch (error) {
-    if (serial === previewNavigationSerial && workspace === rootHandle.value) reportError("error.openFile", error);
+    reportError("error.openFile", error);
   }
-}
-
-async function readPreviewFile(path) {
-  const normalized = normalizePreviewFilePath(path);
-  const existing = openFiles.get(normalized);
-  if (existing) {
-    if (existing.deleted) throw new Error(`File not found: ${normalized}`);
-    assertOpenFileMemoryRead(existing);
-    return existing;
-  }
-  const node = findNodeByPath(tree.value, normalized);
-  if (!node || node.kind !== "file") throw new Error(`File not found: ${normalized}`);
-  if (isImageEntry(node)) return { ...node, fileType: "image", persisted: true };
-  if (!isReadableTextEntry(node)) return { ...node, fileType: "unsupported", persisted: true };
-  return { ...node, fileType: "text", language: getLanguageId(node.name), content: await fileSession.value.readText(node.path), persisted: true };
 }
 
 function normalizePreviewFilePath(path) {
   const normalized = String(path || "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+/g, "/");
   if (!normalized || normalized.split("/").some((part) => !part || part === "." || part === "..")) throw new Error(tr("error.invalidPath"));
   return normalized;
-}
-
-function getPreviewFileContent(file) {
-  return file.model?.getValue() ?? String(file.content || "");
 }
 
 function getPreviewMimeType(file) {
@@ -5087,14 +5076,14 @@ function activateLastOpenFile(excludedPath = "") {
   }
 }
 
-function removeFileState(path, { removed = false } = {}) {
+function removeFileState(path, { removed = false, notifyPreview = true } = {}) {
   const file = openFiles.get(path);
   if (!file) return;
   if (removed) resetPreviewState(path);
   else closePreview(path);
   disposeFileModels(file, { force: true });
   openFiles.delete(path);
-  if (removed || file.isNew || file.dirty) previewContentRevision.value += 1;
+  if (notifyPreview && (removed || file.isNew || file.dirty)) notifyPreviewFileChanged(path);
   removeAiTouchedPath(path);
   selectedChangePaths.delete(path);
   if (activePath.value === path) activateLastOpenFile(path);
@@ -5136,7 +5125,7 @@ async function saveFile(file, options = {}) {
   const hasPendingChange = fileSession.value.hasChange(file.path);
   if (file.deleted) {
     const path = file.path;
-    removeFileState(path, { removed: true });
+    removeFileState(path, { removed: true, notifyPreview: false });
     touchDirtyState();
     if (refresh) await refreshTree();
     if (updateStatus) setStatus(tr("status.deleted", { path }), new Date().toLocaleTimeString(getCurrentLocale()));
@@ -5155,7 +5144,8 @@ async function saveFile(file, options = {}) {
   file.isNew = false;
   file.persisted = true;
   file.version = result?.version ?? file.version;
-  updateDirtyState(file);
+  // 保存只改变落盘状态。等文件树刷新后统一检查，避免新文件在旧树中被误判为缺失。
+  updateDirtyState(file, { notifyPreview: false });
   if (refresh) await refreshTree();
   // 刷新期间还原或删除文件可能已经替换模型，旧的保存任务不得重新登记旧标签。
   if (openFiles.get(file.path) !== file) return true;
@@ -5220,12 +5210,11 @@ function changeActiveLanguage() {
   activeFile.value.monacoLanguage = getMonacoLanguageId(activeFile.value.language);
   monaco.editor.setModelLanguage(activeFile.value.model, activeFile.value.monacoLanguage);
   if (activeFile.value.originalModel) monaco.editor.setModelLanguage(activeFile.value.originalModel, activeFile.value.monacoLanguage);
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(activeFile.value.path);
   if (previewOwnerPath.value === activeFile.value.path) {
     const type = getPreviewType(activeFile.value);
     if (type) {
       previewType.value = type;
-      void updatePreviewContent();
     } else {
       closePreview();
     }
@@ -5233,13 +5222,12 @@ function changeActiveLanguage() {
   setStatus(activeFile.value.path, `${getLanguageLabel(activeFile.value.language)} | ${activeFile.value.dirty ? tr("status.unsaved") : tr("status.saved")}`);
 }
 
-function updateDirtyState(file) {
+function updateDirtyState(file, { notifyPreview = true } = {}) {
   const blobChanged = Boolean(getActiveBlobFile(file)) && file.blob !== file.savedBlob;
   if (isTextFileState(file)) file.size = fileSession.value.fileSystem.policy.getTextSize(file.model.getValue());
   file.dirty = Boolean(file.isNew || file.deleted || blobChanged) || (isTextFileState(file) && file.model.getValue() !== file.savedValue);
   openFiles.set(file.path, file);
-  // 内容变更与标签、列表等界面状态分开计数，避免切换文件重建预览。
-  previewContentRevision.value += 1;
+  if (notifyPreview) notifyPreviewFileChanged(file.path);
   touchDirtyState();
 }
 
@@ -6065,7 +6053,7 @@ async function revertFile(path, options = {}) {
   } else {
     openFiles.set(path, file);
   }
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(path);
   touchDirtyState();
   if (!file.closed && activeDiffPath.value === path) activateFile(path);
   selectedChangePaths.delete(path);
@@ -7858,7 +7846,7 @@ function getAiAllToolDefinitions() {
     { type: "function", name: "read_files", requirements: ["workspace"], description: "Read 1–20 workspace text files including unsaved edits. Each result has its actual line range and next_cursor. Resume with cursors or read_file.", parameters: { type: "object", properties: { paths: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_READ_FILES, items: { type: "string" } }, offset: { type: "integer", minimum: 1, description: "First line per file (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines per file." }, cursors: { type: "object", additionalProperties: { type: "string" }, description: "Map requested paths to their next_cursor. Omit offset and limit when continuing." }, max_chars_per_file: fileReadCharLimit }, required: ["paths"] } },
     { type: "function", name: "read_image", requirements: ["workspace"], description: aiToolDescription("Read an image file and attach it to the next model turn for visual analysis.", "Use this for screenshots, diagrams, mockups, and other workspace image files. Do not use it for non-image files or oversized images."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
     { type: "function", name: "preview_get_state", description: "Read the visible internal preview's path, revision, bridge, page_state and sharing status. An attached bridge can precede DOMContentLoaded or window.load; application resources can still be loading after window.load.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Open a workspace file with its unsaved edits in the visible internal preview. Returns when the document bridge connects. Use preview_get_state for loading progress.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
+    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Open sandboxed HTML or Markdown with unsaved edits. Workspace assets support relative URLs, module and dynamic imports in local scripts, import.meta.url, dedicated workers, fetch GET/HEAD, async XHR GET and dynamic scripts, styles, images and media. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
     { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Reload the visible preview from current workspace content, including unsaved edits. Temporary DOM and script changes reset.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "preview_set_viewport", requirements: ["preview"], description: "Set the visible preview's layout size without reloading, or use reset to follow its container. Returns CSS viewport, displayed size and scale. Screenshots capture the scaled panel. Device hardware, input and user agent stay as configured.", parameters: { type: "object", properties: {
       width: { type: "integer", minimum: 1, maximum: PREVIEW_VIEWPORT_MAX_SIZE, description: "Layout width in CSS pixels; required unless reset=true." },
@@ -8206,7 +8194,7 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
       if (!previewPaneVisible.value || !state.attached || !state.ready || state.error
         || state.path !== rendered.path || state.revision !== rendered.revision
         || (["preview_inspect", "preview_screenshot"].includes(name) && state.viewportRevision !== rendered.viewportRevision)
-        || previewRenderSerial !== rendered.serial || previewContentRevision.value !== rendered.contentRevision || diskTree.value !== rendered.diskTree) {
+        || previewSyncSerial) {
         throw new Error("Preview document changed or has pending rendering; result discarded");
       }
     }
@@ -8243,7 +8231,7 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   if (!getAiRequirementStatus("preview").met) throw new Error("No attached internal preview iframe");
   if (name === "preview_refresh") {
     targetSerial = ++previewTargetSerial;
-    void updatePreviewContent();
+    void updatePreviewContent({ force: true });
   }
   // 只等待最新文档准备和桥接连接，不等待资源加载，也不隐式刷新页面。
   while (true) {
@@ -8270,7 +8258,7 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   }
   const state = previewSession.getState();
   if (!state.ready || state.error || state.path !== previewPath.value || state.suffix !== previewUrlSuffix.value || previewSyncSerial) throw new Error(state.error || "Preview frame is not ready or has pending rendering");
-  rendered = { path: state.path, revision: state.revision, viewportRevision: state.viewportRevision, serial: previewRenderSerial, contentRevision: previewContentRevision.value, diskTree: diskTree.value };
+  rendered = { path: state.path, revision: state.revision, viewportRevision: state.viewportRevision };
   assertTarget();
   if (["preview_get_state", "preview_open", "preview_refresh"].includes(name)) return { summary: tr("ai.summary.previewConnected", { details: formatAiPreviewSummary(state) }), ...getAiPreviewState() };
   if (name === "preview_get_errors") {
@@ -8913,7 +8901,7 @@ async function createVirtualFileState(path, options = {}) {
   const fileState = { name, path, fileType: "text", model, originalModel: null, savedValue: "", lastLegalValue: content, lastStagedValue: "", dirty: true, closed: options.closed ?? true, language, monacoLanguage, isNew: true, persisted: false, deleted: false, size: workspace.session.fileSystem.policy.getTextSize(content), mimeType: getMimeType(path, "text/plain;charset=utf-8"), version: null };
   attachTextModelListener(fileState);
   openFiles.set(path, fileState);
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(path);
   try {
     await queueFileStage(fileState, (session) => session.stageText(path, content, {
       mimeType: fileState.mimeType,
@@ -9289,7 +9277,7 @@ function createVirtualImageFileState(path, blob, workspace = captureWorkspace())
   const fileState = { name, path, fileType: "image", blob: imageBlob, savedBlob: null, objectUrl: URL.createObjectURL(imageBlob), size: imageBlob.size, mimeType: imageBlob.type || FileUtils.getImageMimeType(name), dirty: true, closed: false, language: "plaintext", monacoLanguage: "plaintext", isNew: true, persisted: false, deleted: false, version: null };
   fileState.model = getOrCreatePreviewModel(getReadonlyPreviewContent(fileState), path);
   openFiles.set(path, fileState);
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(path);
   touchDirtyState();
   return fileState;
 }
@@ -9303,7 +9291,7 @@ function createVirtualBinaryFileState(path, blob, workspace = captureWorkspace()
   const fileState = { name, path, fileType: "unsupported", blob: binaryBlob, savedBlob: null, size: binaryBlob.size, mimeType: binaryBlob.type || getMimeType(name), dirty: true, closed: true, language: "plaintext", monacoLanguage: "plaintext", isNew: true, persisted: false, deleted: false, version: null };
   fileState.model = getOrCreatePreviewModel(getReadonlyPreviewContent(fileState), path);
   openFiles.set(path, fileState);
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(path);
   touchDirtyState();
   return fileState;
 }
@@ -10621,7 +10609,7 @@ async function markFileDeleted(path, options = {}, workspace = captureWorkspace(
   else refreshReadonlyPreviewModel(file);
   file.dirty = true;
   openFiles.set(file.path, file);
-  previewContentRevision.value += 1;
+  notifyPreviewFileChanged(file.path);
   touchDirtyState();
   if (activePath.value === file.path && !activeDiffPath.value) activateDiff(file.path);
   setStatus(tr("status.pendingDelete", { path: file.path }), tr("status.unsaved"));

@@ -9,20 +9,33 @@ const files = [
     {path: 'site/pages/next.html', mimeType: 'text/html', content: '<h1 id="target">Next page</h1><a href="../index.html">Home</a>'},
 ];
 
-async function setup(page, input = files) {
+async function setup(page, input = files, {onDemand = false, withStat = true, maxBytes} = {}) {
     await page.goto('/test/runtime-harness.html');
-    await page.evaluate(async (input) => {
+    await page.evaluate(async ({input, onDemand, withStat, maxBytes}) => {
         const {createPreviewSession} = await import('/src/shared/preview/index.js');
         window.files = input;
         const image = input.find((file) => file.mimeType === 'image/svg+xml');
         if (image) image.content = new Blob([image.content], {type: image.mimeType});
         document.body.innerHTML = '<button id="capture">Capture</button><iframe style="width:640px;height:400px"></iframe>';
-        window.session = createPreviewSession(input);
+        window.reads = [];
+        const source = {
+            maxBytes,
+            async readFile(path) {
+                reads.push(path);
+                const file = input.find(item => item.path === path);
+                return file ? {content: file.content, mimeType: file.mimeType} : null;
+            },
+        };
+        if (withStat) source.stat = async path => {
+            const file = input.find(item => item.path === path);
+            return file ? {version: file.version || 'v1'} : null;
+        };
+        window.session = createPreviewSession(onDemand ? source : input);
         window.detach = session.attachFrame(document.querySelector('iframe'));
         window.captureError = '';
         document.querySelector('button').onclick = () => session.startCapture().catch((error) => { window.captureError = error.message; });
         await session.open(input[0].path);
-    }, input);
+    }, {input, onDemand, withStat, maxBytes});
     await ready(page);
 }
 
@@ -200,4 +213,238 @@ test('capture mock: crop, real video/canvas PNG, refresh preservation, stale scr
     await expect.poll(() => page.evaluate(() => session.getState().capture.status)).toBe('active');
     await page.evaluate(() => detach());
     expect(await page.evaluate(() => session.getState().capture.status)).toBe('idle');
+});
+
+test('按需预览仅检查依赖，内容未变保留表单，批量变更只重载一次并可补齐缺失文件', async ({page}) => {
+    await setup(page, [
+        {path: 'site/index.html', mimeType: 'text/html', content: '<input><h1>标题</h1><link rel="stylesheet" href="css/main.css"><link rel="stylesheet" href="late.css">'},
+        ...files.slice(1),
+    ], {onDemand: true});
+    const frame = page.frameLocator('iframe');
+    const revision = () => page.evaluate(() => session.getState().revision);
+    const initial = await revision();
+    await frame.locator('input').fill('保留');
+    expect(await page.evaluate(() => session.getDependencies())).toEqual(expect.arrayContaining([
+        'site/index.html', 'site/css/main.css', 'site/css/nested/base.css', 'images/tile.svg', 'site/late.css',
+    ]));
+    expect(await page.evaluate(async () => {
+        reads.length = 0;
+        await session.notifyChanges(['site/pages/next.html']);
+        await session.checkChanges();
+        return reads;
+    })).not.toContain('site/pages/next.html');
+    await page.evaluate(async () => {
+        const image = files.find(file => file.path === 'images/tile.svg');
+        image.content = image.content.slice(0, image.content.size, image.mimeType);
+        image.version = 'v2';
+        await session.checkChanges();
+        await session.notifyChanges(['site/css/main.css']);
+    });
+    expect(await revision()).toBe(initial);
+    await expect(frame.locator('input')).toHaveValue('保留');
+
+    // 即使版本号未变，显式通知的依赖也必须核对实际内容。
+    await page.evaluate(async () => {
+        files.find(file => file.path.endsWith('base.css')).content = 'body{background:rgb(1,2,3)}';
+        files.find(file => file.path.endsWith('main.css')).content += 'h1{color:rgb(7,8,9)}';
+        await session.notifyChanges(['site/css/nested/base.css', 'site/css/main.css', 'site/css/main.css']);
+    });
+    await expect(frame.locator('body')).toHaveCSS('background-color', 'rgb(1, 2, 3)');
+    await expect(frame.locator('h1')).toHaveCSS('color', 'rgb(7, 8, 9)');
+    expect(await revision()).toBe(initial + 1);
+    await page.evaluate(async () => {
+        files.push({path: 'site/late.css', mimeType: 'text/css', content: 'h1{font-size:37px}'});
+        await session.checkChanges();
+    });
+    await expect(frame.locator('h1')).toHaveCSS('font-size', '37px');
+    expect(await revision()).toBe(initial + 2);
+    await page.evaluate(() => session.refresh());
+    expect(await revision()).toBe(initial + 3);
+    await page.evaluate(() => session.reset());
+    expect(await page.evaluate(() => session.getDependencies())).toEqual([]);
+    await page.evaluate(() => session.dispose());
+});
+
+test('动态读取按页面路径解析，模块按自身路径导入，无版本接口时检查内容，外域和越界不读取工作区', async ({page}) => {
+    await page.route('https://preview.example.invalid/**', route => route.fulfill({
+        headers: {'Access-Control-Allow-Origin': '*'}, contentType: 'text/plain', body: 'external',
+    }));
+    await setup(page, [
+        {path: 'site/index.html', mimeType: 'text/html', content: '<h1></h1><script type="module" src="./scripts/main.js"></script>'},
+        {path: 'site/scripts/main.js', mimeType: 'text/javascript', content: 'import {title} from "./lib/title.js";document.querySelector("h1").textContent=title'},
+        {path: 'site/scripts/lib/title.js', mimeType: 'text/javascript', content: 'export const title = "模块";'},
+        {path: 'site/data/file one.txt', mimeType: 'text/plain', content: '动态内容'},
+        {path: 'shared.json', mimeType: 'application/json', content: '{"count":42}'},
+        files.find(file => file.path === 'images/tile.svg'),
+    ], {onDemand: true, withStat: false});
+    const frame = page.frameLocator('iframe');
+    await expect(frame.locator('h1')).toHaveText('模块');
+    const initial = await page.evaluate(() => session.getState().revision);
+    const values = await frame.locator('body').evaluate(async () => {
+        const text = await fetch('./data/file%20one.txt?cache=1#fragment').then(r => r.text());
+        const cloned = await fetch(new Request('./data/file%20one.txt').clone()).then(r => r.text());
+        const count = await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', '../shared.json');
+            xhr.responseType = 'json';
+            xhr.onload = () => resolve(xhr.response.count);
+            xhr.onerror = () => reject(new Error('XHR 失败'));
+            xhr.send();
+        });
+        const image = new Image();
+        await new Promise((resolve, reject) => {
+            image.onload = resolve;
+            image.onerror = () => reject(new Error('图片加载失败'));
+            image.src = '../images/tile.svg';
+        });
+        const missing = await fetch('missing.json');
+        const escaped = await fetch('../../escape.txt');
+        const external = await fetch('https://preview.example.invalid/outside.txt').then(r => r.text());
+        return [text, cloned, count, image.naturalWidth, missing.status, escaped.status, external];
+    });
+    expect(values).toEqual(['动态内容', '动态内容', 42, 7, 404, 404, 'external']);
+    expect(await page.evaluate(() => session.getDependencies())).toEqual(expect.arrayContaining([
+        'site/scripts/lib/title.js', 'site/data/file one.txt', 'shared.json', 'images/tile.svg', 'site/missing.json',
+    ]));
+    expect(await page.evaluate(() => reads.some(path => /escape|outside/.test(path)))).toBe(false);
+    await page.evaluate(() => session.checkChanges());
+    expect(await page.evaluate(() => session.getState().revision)).toBe(initial);
+    await page.evaluate(async () => {
+        files.find(file => file.path === 'shared.json').content = '{"count":43}';
+        await session.checkChanges();
+    });
+    expect(await page.evaluate(() => session.getState().revision)).toBe(initial + 1);
+    await expect(frame.locator('h1')).toHaveText('模块');
+    await page.evaluate(() => session.dispose());
+});
+
+test('普通脚本和模块均可动态导入，嵌套模块中的资源相对 import.meta.url 解析', async ({page}) => {
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: `<body><img>
+            <script>import('./inline.js').then(m => document.body.dataset.inline = m.default)</script>
+            <script src="js/plain.js"></script><script type="module" src="js/app.js"></script>`},
+        {path: 'web/inline.js', mimeType: 'text/javascript', content: 'export default "内联"'},
+        {path: 'web/js/plain.js', mimeType: 'text/javascript', content: `
+            const path = "./plain-value.js";
+            import(path).then(m => document.body.dataset.plain = m.default);`},
+        {path: 'web/js/plain-value.js', mimeType: 'text/javascript', content: 'export default "外链"'},
+        {path: 'web/js/app.js', mimeType: 'text/javascript', content: 'const name = "part"; await import(`./lib/${name}.js`);'},
+        {path: 'web/js/lib/part.js', mimeType: 'text/javascript', content: `
+            import {file} from "./value.js";
+            const response = await fetch(new URL(file, import.meta.url));
+            document.body.dataset.fetched = await response.text();
+            document.querySelector("img").src = new URL("./tile.svg", import.meta.url);`},
+        {path: 'web/js/lib/value.js', mimeType: 'text/javascript', content: 'export const file = "./value.txt"'},
+        {path: 'web/js/lib/value.txt', mimeType: 'text/plain', content: '模块资源'},
+        {...files.find(file => file.path === 'images/tile.svg'), path: 'web/js/lib/tile.svg'},
+    ], {onDemand: true});
+    const frame = page.frameLocator('iframe');
+    await expect(frame.locator('body')).toHaveAttribute('data-inline', '内联');
+    await expect(frame.locator('body')).toHaveAttribute('data-plain', '外链');
+    await expect(frame.locator('body')).toHaveAttribute('data-fetched', '模块资源');
+    await expect.poll(() => frame.locator('img').evaluate(img => img.naturalWidth)).toBe(7);
+    expect(await page.evaluate(() => session.getDependencies())).toEqual(expect.arrayContaining([
+        'web/js/plain-value.js', 'web/js/lib/value.js', 'web/js/lib/tile.svg', 'web/js/lib/value.txt',
+    ]));
+});
+
+test('经典和模块 Worker 都能接收启动期间发送的消息，模块 Worker 可导入依赖', async ({page}) => {
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: '<body>Worker'},
+        {path: 'web/js/classic.js', mimeType: 'text/javascript', content: 'onmessage = e => postMessage(e.data + 1)'},
+        {path: 'web/js/module.js', mimeType: 'text/javascript', content: `
+            import {n} from "./dep.js";
+            const response = await fetch(new URL("./test.txt", import.meta.url));
+            const text = await response.text();
+            self.onmessage = e => postMessage(text + (e.data + n));`},
+        {path: 'web/js/test.txt', mimeType: 'text/plain', content: '结果'},
+        {path: 'web/js/dep.js', mimeType: 'text/javascript', content: 'export const n = 2'},
+    ], {onDemand: true});
+    const body = page.frameLocator('iframe').locator('body');
+    await body.evaluate(el => {
+        for (const type of ['classic', 'module']) {
+            const worker = new Worker('./js/' + type + '.js', {type});
+            worker.onerror = event => { el.dataset[type] = event.message || 'Worker 加载失败'; };
+            worker.onmessage = e => {
+                el.dataset[type] = e.data;
+                worker.terminate();
+            };
+            worker.postMessage(40);
+        }
+    });
+    await expect(body).toHaveAttribute('data-classic', '41');
+    await expect(body).toHaveAttribute('data-module', '结果42');
+    expect(await page.evaluate(() => session.getDependencies())).toEqual(expect.arrayContaining(['web/js/dep.js', 'web/js/test.txt']));
+});
+
+test('动态创建脚本、样式和音频，并从 srcset 加载图片', async ({page}) => {
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: '<body><img srcset="../images/tile.svg 1x">'},
+        {path: 'web/main.js', mimeType: 'text/javascript', content: 'document.body.dataset.loaded = "yes"'},
+        {path: 'web/js/mod.js', mimeType: 'text/javascript', content: 'import {value} from "./dep.js"; document.body.dataset.module = value'},
+        {path: 'web/js/dep.js', mimeType: 'text/javascript', content: 'export const value = "动态模块"'},
+        {path: 'web/main.css', mimeType: 'text/css', content: 'body {color: rgb(8, 9, 10)}'},
+        files.find(file => file.path === 'images/tile.svg'),
+    ], {onDemand: true});
+    await page.evaluate(() => {
+        // 8 位单声道 PCM，8 kHz，80 个采样点。
+        const header = [82,73,70,70,116,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,100,97,116,97,80,0,0,0];
+        files.push({path: 'web/tone.wav', mimeType: 'audio/wav', content: new Blob([new Uint8Array([...header, ...Array(80).fill(128)])])});
+    });
+    const frame = page.frameLocator('iframe');
+    const body = frame.locator('body');
+    await body.evaluate(el => {
+        for (const [src, type] of [['main.js', 'text/javascript'], ['js/mod.js', 'module']]) {
+            const script = document.createElement('script');
+            script.type = type;
+            script.src = src;
+            el.append(script);
+        }
+        const link = document.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = 'main.css';
+        document.head.append(link);
+        const audio = new Audio('tone.wav');
+        audio.onloadedmetadata = () => { el.dataset.duration = audio.duration; };
+        el.append(audio);
+    });
+    await expect(body).toHaveAttribute('data-loaded', 'yes');
+    await expect(body).toHaveAttribute('data-module', '动态模块');
+    await expect(body).toHaveCSS('color', 'rgb(8, 9, 10)');
+    await expect(body).toHaveAttribute('data-duration', '0.01');
+    await expect.poll(() => frame.locator('img').evaluate(img => img.naturalWidth)).toBe(7);
+});
+
+test('越界静态资源不请求宿主，动态读取区分缺失和超预算', async ({page}) => {
+    const requests = [];
+    await page.route('**/outside-*', route => {
+        requests.push(route.request().url());
+        return route.abort();
+    });
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: `
+            <link rel="stylesheet" href="../../outside-main.css">
+            <style>body { background: url(../../outside-bg.svg) }</style>
+            <body><img src="../../outside-img.png"><script src="../../outside-app.js"></script>`},
+        {path: 'web/big.txt', mimeType: 'text/plain', content: 'x'.repeat(4096)},
+    ], {onDemand: true, maxBytes: 2048});
+    const statuses = await page.frameLocator('iframe').locator('body').evaluate(async () => {
+        await new Promise(resolve => {
+            if (document.readyState === 'complete') resolve();
+            else window.addEventListener('load', resolve, {once: true});
+        });
+        return Promise.all(['missing.txt', 'big.txt'].map(async path => (await fetch(path)).status));
+    });
+    expect(statuses).toEqual([404, 413]);
+    expect(requests).toEqual([]);
+    expect(await page.evaluate(() => reads.some(path => path.includes('outside-')))).toBe(false);
+});
+
+test('静态导入的模块缺失时预览仍能就绪并显示正文', async ({page}) => {
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: '<h1>正文</h1><script type="module" src="entry.js"></script>'},
+        {path: 'web/entry.js', mimeType: 'text/javascript', content: 'import "./missing.js";'},
+    ], {onDemand: true});
+    await expect(page.frameLocator('iframe').locator('h1')).toHaveText('正文');
+    expect(await page.evaluate(() => session.getDependencies())).toContain('web/missing.js');
 });

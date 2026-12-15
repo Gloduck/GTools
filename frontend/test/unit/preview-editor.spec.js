@@ -7,6 +7,7 @@ async function openWorkspace(page, files) {
     await page.goto('/codeEditor');
     await expect(page.locator('.monaco-host:not(.diff-host) .monaco-editor')).toBeAttached({timeout: 15000});
     await page.evaluate(async (entries) => {
+        Object.defineProperty(navigator.storage, 'persisted', {configurable: true, value: async () => true});
         const root = await navigator.storage.getDirectory();
         for await (const [name] of root.entries()) await root.removeEntry(name, {recursive: true});
         for (const [path, content] of Object.entries(entries)) {
@@ -16,7 +17,14 @@ async function openWorkspace(page, files) {
             for (const part of parts) directory = await directory.getDirectoryHandle(part, {create: true});
             const handle = await directory.getFileHandle(name, {create: true});
             const writable = await handle.createWritable();
-            await writable.write(typeof content === 'number' ? new Uint8Array(content) : content);
+            if (typeof content === 'number') {
+                // 给有效 PNG 追加填充，验证超过内联限制的图片也可以实际解码。
+                const canvas = document.createElement('canvas');
+                canvas.width = 13;
+                canvas.height = 9;
+                const png = await new Promise(resolve => canvas.toBlob(resolve, 'image/png'));
+                await writable.write(new Blob([png, new Uint8Array(content - png.size)]));
+            } else await writable.write(content);
             await writable.close();
         }
     }, files);
@@ -31,6 +39,7 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
         'b.html': '<link rel="stylesheet" href="b.css"><h1>Document B</h1><script src="app.js"></script><a href="a.html">Back to A</a>',
         'b.css': 'h1 { color: rgb(12, 34, 56); }',
         'app.js': savedScript,
+        'extra.txt': '独立窗口读取',
     });
     await page.locator('.file-tree').getByTitle('a.html', {exact: true}).click();
     await page.getByRole('button', {name: 'Preview', exact: true}).click();
@@ -85,11 +94,14 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
     await expect(frame.locator('h1')).toHaveText('Document A');
     expect(await page.evaluate(() => document.querySelector('.preview-frame') === window.originalPreviewFrame)).toBe(true);
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    await popup.close();
 
     await page.locator('.tab[title="app.js"]').click();
     await page.locator('.preview-header').getByRole('button', {name: 'Close', exact: true}).click();
     await expect(page.locator('.preview-frame')).toHaveCount(0);
+    const heading = popup.frameLocator('iframe').locator('h1');
+    await expect(heading).toHaveText('Document A');
+    expect(await heading.evaluate(async () => (await fetch('./extra.txt')).text())).toBe('独立窗口读取');
+    await popup.close();
     await page.locator('.tab[title="a.html"]').click();
     await expect(page.locator('.preview-frame')).toHaveCount(0);
     await page.getByRole('button', {name: 'Preview', exact: true}).click();
@@ -100,13 +112,14 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
 
 for (const [path, content] of [
     ['readme.md', '# Resources\n\n[Source](src/)\n\n[Missing](missing.html)\n\n![Large](large.png)\n\n![Typed](typed.asset)'],
-    ['resources.html', '<h1>Resources</h1><a href="src/">Source</a><a href="missing.html">Missing</a><img alt="Large" src="large.png"><img alt="Typed" src="typed.asset">'],
+    ['resources.html', '<link rel="stylesheet" href="assets/style.css"><h1>Resources</h1><a href="src/">Source</a><a href="missing.html">Missing</a><img alt="Large" src="large.png"><img alt="Typed" src="typed.asset">'],
 ]) {
-    test(`${path} skips directory/missing references and oversized images, retaining a Blob MIME type`, async ({page}) => {
+    test(`${path} 跳过目录和缺失引用，保留 Blob 类型并按需加载大图片`, async ({page}) => {
         await openWorkspace(page, {
             [path]: content,
             'src/app.js': '// 用于建立目录链接的目标目录',
             'large.png': 9 * 1024 * 1024,
+            'assets/style.css': 'h1 { background-image: url(../large.png) }',
             'typed.asset': '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="9"><rect width="7" height="9" fill="red"/></svg>',
         });
         await page.evaluate(async () => {
@@ -124,6 +137,16 @@ for (const [path, content] of [
         await expect(frame.getByAltText('Typed')).toHaveAttribute('src', /^data:image\/svg\+xml/);
         await expect.poll(() => frame.getByAltText('Typed').evaluate((image) => image.naturalWidth)).toBe(7);
         await expect(frame.getByAltText('Large')).not.toHaveAttribute('src', /^data:/);
+        if (path === 'resources.html') {
+            await expect.poll(() => frame.locator('h1').evaluate(async node => {
+                const url = getComputedStyle(node).backgroundImage.match(/^url\("(.+)"\)$/)?.[1];
+                if (!url) return 0;
+                const image = new Image();
+                image.src = url;
+                await image.decode().catch(() => {});
+                return image.naturalWidth;
+            })).toBe(13);
+        }
         await expect(page.getByRole('dialog')).toHaveCount(0);
     });
 }
@@ -151,6 +174,46 @@ test('固定预览在桌面和窄屏图片视图中保持可见且不遮挡编�
             return narrow ? image.bottom <= preview.top + 1 : image.right <= preview.left + 1;
         }, width <= 760)).toBe(true);
     }
+});
+
+test('刷新文件树保留运行状态，动态读取的文件在磁盘改变后才重载', async ({page}) => {
+    await openWorkspace(page, {
+        'index.html': '<input><h1></h1><script>fetch("./data.txt").then(r=>r.text()).then(t=>document.querySelector("h1").textContent=t)</script>',
+        'data.txt': '原内容',
+    });
+    await page.locator('.file-tree').getByTitle('data.txt', {exact: true}).click();
+    await page.locator('.file-tree').getByTitle('index.html', {exact: true}).click();
+    await page.getByRole('button', {name: 'Preview', exact: true}).click();
+    const frame = page.frameLocator('.preview-frame');
+    await expect(frame.locator('h1')).toHaveText('原内容');
+    await frame.locator('input').fill('保留');
+    await page.evaluate(() => {
+        window.previewLoads = 0;
+        document.querySelector('.preview-frame').addEventListener('load', () => window.previewLoads++);
+    });
+
+    async function writeAndRefresh(name, text) {
+        await page.evaluate(async ({name, text}) => {
+            const root = await navigator.storage.getDirectory();
+            const handle = await root.getFileHandle(name, {create: true});
+            const writer = await handle.createWritable();
+            await writer.write(text);
+            await writer.close();
+        }, {name, text});
+        await page.getByRole('button', {name: 'Refresh Tree', exact: true}).click();
+    }
+
+    await writeAndRefresh('other.txt', '新增文件');
+    await expect(page.locator('.file-tree').getByTitle('other.txt', {exact: true})).toBeVisible();
+    await expect(frame.locator('input')).toHaveValue('保留');
+    await writeAndRefresh('data.txt', '更新后的内容');
+    await expect(frame.locator('h1')).toHaveText('更新后的内容');
+    await expect.poll(() => page.evaluate(() => window.previewLoads)).toBe(1);
+    await frame.locator('input').fill('刷新后清空');
+    await page.getByRole('button', {name: 'Refresh Preview', exact: true}).click();
+    await expect(frame.locator('input')).toHaveValue('');
+    await expect(frame.locator('h1')).toHaveText('更新后的内容');
+    await expect.poll(() => page.evaluate(() => window.previewLoads)).toBe(2);
 });
 
 test('仅打开切换和关闭文件不重建预览，脚本内容连续修改仍自动刷新', async ({page}) => {
@@ -332,3 +395,26 @@ for (const [name, cancelled] of [
         }
     });
 }
+
+test('新建未保存页面首次写入磁盘后保留预览表单', async ({page}) => {
+    await openWorkspace(page, {'notes.txt': '工作区'});
+    await page.locator('.file-tree').dispatchEvent('contextmenu', {clientX: 240, clientY: 240});
+    await page.getByRole('menuitem', {name: 'New File', exact: true}).click();
+    const dialog = page.getByRole('dialog', {name: 'New File'});
+    await dialog.getByRole('textbox').fill('new.html');
+    await dialog.getByRole('checkbox').uncheck();
+    await dialog.getByRole('button', {name: 'New File', exact: true}).click();
+    const editor = page.getByLabel('Code editor', {exact: true}).getByRole('textbox', {name: 'Editor content', exact: true});
+    await editor.focus();
+    await page.keyboard.insertText('<input value="初始">');
+    await page.getByRole('button', {name: 'Preview', exact: true}).click();
+    const input = page.frameLocator('.preview-frame').locator('input');
+    await input.fill('首次保存后保留');
+    await editor.press('Control+s');
+    await expect(page.getByText('Saved new.html', {exact: true})).toBeVisible();
+    expect(await page.evaluate(async () => {
+        const root = await navigator.storage.getDirectory();
+        return (await (await root.getFileHandle('new.html')).getFile()).text();
+    })).toBe('<input value="初始">');
+    await expect(input).toHaveValue('首次保存后保留');
+});

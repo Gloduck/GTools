@@ -1,13 +1,18 @@
-import {normalizePreviewPath, PREVIEW_FRAME_SANDBOX, renderPreview} from './resources.js';
-import {previewBridge} from './bridge.js';
+import {createPreviewResources, loadPreviewResource, normalizePreviewPath, PREVIEW_FRAME_SANDBOX, renderPreview, resolvePreviewUrl} from './resources.js';
+import {previewBridge, previewFetch, previewResourceBridge, previewRuntime, previewWorkerBootstrap} from './bridge.js';
 import {createPreviewCapture} from './capture.js';
 import {createPreviewViewport} from './viewport.js';
 export {collectPreviewReferences, normalizePreviewPath, resolvePreviewUrl, PREVIEW_FRAME_SANDBOX} from './resources.js';
 export {createPreviewWindow} from './window.js';
 export {createPreviewViewport, PREVIEW_VIEWPORT_MAX_SIZE} from './viewport.js';
 
-export function createPreviewSession(initialFiles) {
-    let files = fileMap(initialFiles);
+// readFile(path) 返回 {content, mimeType}，缺失或不可访问时返回 null；stat(path) 可选。
+export function createPreviewSession(input) {
+    let files = Array.isArray(input) ? fileMap(input) : null;
+    const source = files ? {readFile: path => files.get(path)} : input;
+    if (typeof source?.readFile !== 'function') throw new TypeError('Expected preview files or a readFile callback');
+    let resources = null, rendering = Promise.resolve(), checks = Promise.resolve();
+    let documentRevision = 0;
     let frame = null, disposed = false, revision = 0, path = '', suffix = '', content = '', ready = false, error = null;
     let requestId = 0;
     let pageState = null;
@@ -83,25 +88,64 @@ export function createPreviewSession(initialFiles) {
             check();
         });
     }
-    async function rebuild() {
+    function rebuild(reusable) {
         assertLive();
+        if (!reusable) checks = Promise.resolve();
+        resources?.dispose();
+        resources = createPreviewResources(source, reusable);
+        rendering = render(resources);
+        return rendering;
+    }
+
+    function checkChanges(paths) {
+        assertLive();
+        const next = checks.then(async () => {
+            const current = resources;
+            if (!current || !path || disposed) return getState();
+            try {
+                await rendering.catch(failure => {
+                    if (failure.code !== 'PREVIEW_BRIDGE_TIMEOUT' || !ready) throw failure;
+                });
+                if (current !== resources) return getState();
+                const reusable = await current.check(paths);
+                if (current === resources && reusable) return rebuild(reusable);
+            } catch (failure) {
+                if (current === resources) {
+                    if (error) return rebuild();
+                    throw failure;
+                }
+            }
+            return getState();
+        });
+        checks = next.catch(() => {});
+        return next;
+    }
+
+    async function render(currentResources) {
         if (!viewport) bindViewport();
         invalidate();
         const current = revision;
+        documentRevision = current;
         errors = [];
         error = null;
         content = '';
         publish();
         if (!path) return getState();
         try {
-            const bridge = `(${previewBridge.toString()})(${JSON.stringify(token)},${current},${JSON.stringify(suffix).replaceAll('<', '\\u003c')})`;
-            const next = await renderPreview(files, path, bridge);
-            if (current !== revision || disposed) return getState();
+            // 参数可能来自文件名，不能让其闭合内联脚本。
+            const encode = value => JSON.stringify(value).replaceAll('<', '\\u003c');
+            const worker = encode(`(${previewWorkerBootstrap.toString()})(url => import(url), ${previewFetch.toString()});`);
+            const runtime = `hooks => (${previewRuntime.toString()})(hooks,${worker},(url, options) => options === undefined ? import(url) : import(url, options))`;
+            const args = `${encode(token)},${current}`;
+            const bridge = `(${previewResourceBridge.toString()})(${args},${encode(path)},${runtime},${previewFetch.toString()});(${previewBridge.toString()})(${args},${encode(suffix)});`;
+            const next = await renderPreview(currentResources.read, path, bridge);
+            // 内嵌面板关闭时独立窗口可能仍在，只有替换或释放资源才作废本次渲染。
+            if (resources !== currentResources || disposed) return getState();
             content = next;
             if (frame) frame.srcdoc = content;
             publish();
         } catch (failure) {
-            if (current !== revision || disposed) return getState();
+            if (resources !== currentResources || disposed) return getState();
             content = '';
             if (frame) frame.srcdoc = '';
             error = failure.message;
@@ -118,12 +162,37 @@ export function createPreviewSession(initialFiles) {
         }
         return getState();
     }
+    // 独立窗口和内嵌 iframe 共享读取权限与预算。旧文档的异步响应不能跨越工作区。
+    function acceptsDocument(message) {
+        return Boolean(resources && message.token === token && message.revision === documentRevision);
+    }
+    async function readResource(message) {
+        const current = resources;
+        if (!acceptsDocument(message) || typeof message.url !== 'string') return {blob: null};
+        const resolved = resolvePreviewUrl(message.url, path);
+        if (!resolved) return {blob: null};
+        try {
+            const result = await loadPreviewResource(current.read, resolved, message.kind);
+            return current === resources ? result : {blob: null};
+        } catch (error) {
+            if (error.status === 413 || error.code === 'FILE_TOO_LARGE') return {blob: null, status: 413, error: 'Preview resource limit exceeded'};
+            if (error.status === 404 || error.code === 'FILE_NOT_FOUND') return {blob: null, status: 404};
+            return {blob: null, status: 500, error: 'Preview resource unavailable'};
+        }
+    }
+
     function receive(event) {
         const message = event.data;
         if (!frame || event.source !== frame.contentWindow || message?.token !== token || message.revision !== revision) return;
         if (message.channel !== 'preview-session') return;
+        if (message.type === 'resource') {
+            const port = event.ports[0];
+            if (port) void readResource(message).then(result => { port.postMessage(result); port.close(); });
+            return;
+        }
         if (message.pageState) pageState = {...message.pageState};
         if (message.type === 'navigate') {
+            if (source.onNavigate) return source.onNavigate(message.path, message.suffix);
             session.open(message.path + (message.suffix || '')).catch(() => {});
             return;
         }
@@ -191,8 +260,11 @@ export function createPreviewSession(initialFiles) {
         },
         setFiles(next) {
             assertLive();
+            if (!files) throw new Error('setFiles requires an array-backed preview');
             files = fileMap(next);
             if (path && !files.has(path)) {
+                resources?.dispose();
+                resources = null;
                 invalidate();
                 content = '';
                 error = `File not found: ${path}`;
@@ -210,7 +282,12 @@ export function createPreviewSession(initialFiles) {
             suffix = index < 0 ? '' : next.slice(index);
             return rebuild();
         },
-        refresh: rebuild,
+        refresh: () => rebuild(),
+        checkChanges: () => checkChanges(),
+        notifyChanges: paths => checkChanges(new Set(paths.map(normalizePreviewPath))),
+        getDependencies: () => resources?.dependencies() || [],
+        readResource, acceptsDocument,
+        invalidateFile: path => resources?.invalidateFile(path),
         inspect: (options) => request('inspect', options),
         evaluate(options) {
             if (typeof options?.code !== 'string' || options.code.length > 50000) return Promise.reject(new Error('Provide an async function body of at most 50000 characters'));
@@ -243,6 +320,8 @@ export function createPreviewSession(initialFiles) {
         reset() {
             assertLive();
             invalidate();
+            resources?.dispose();
+            resources = null;
             path = suffix = content = '';
             error = null;
             errors = [];
@@ -261,7 +340,7 @@ export function createPreviewSession(initialFiles) {
             viewport?.dispose();
             viewport = viewportContainer = null;
             frame = null;
-            files.clear();
+            files?.clear();
             window.removeEventListener('message', receive);
             publish();
             listeners.clear();

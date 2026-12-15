@@ -135,6 +135,7 @@ test('固定预览在切换编辑文件和显式更换目标后保留原生共�
     const savedStyle = 'h1 { color: rgb(12, 34, 56); }';
     // 主编辑器初始化后再通过真实文件句柄填充 OPFS，避免初始化清理覆盖测试文件。
     await page.evaluate(async (files) => {
+        Object.defineProperty(navigator.storage, 'persisted', {configurable: true, value: async () => true});
         const root = await navigator.storage.getDirectory();
         for await (const [name] of root.entries()) await root.removeEntry(name, {recursive: true});
         const canvas = document.createElement('canvas');

@@ -28,7 +28,14 @@ export function createPreviewWindow(session, {
                 clients.add(message.clientId);
                 if (latest) channel.postMessage({...latest, targetClientId: message.clientId});
                 onClientsChanged(clients.size);
-            } else if (message.type === 'preview:navigate') {
+            } else if (message.type === 'preview:resource') {
+                if (!clients.has(message.clientId) || message.windowRevision !== latest?.revision) return;
+                const snapshot = latest;
+                void session.readResource(message).then(result => {
+                    if (snapshot !== latest || !clients.has(message.clientId)) return;
+                    channel?.postMessage({type: 'preview:result', targetClientId: message.clientId, id: message.id, ...result});
+                });
+            } else if (message.type === 'preview:navigate' && clients.has(message.clientId) && message.windowRevision === latest?.revision && session.acceptsDocument(message)) {
                 void Promise.resolve(onNavigate(message.path, message.suffix || '')).catch(() => {});
             } else if (message.type === 'preview:unsubscribe') {
                 clients.delete(message.clientId);
@@ -94,14 +101,29 @@ function createPreviewPageUrl(initialUpdate, channelName, locale) {
       if (!("BroadcastChannel" in window)) return;
       const channel = new BroadcastChannel(${JSON.stringify(channelName)});
       const clientId = crypto.randomUUID();
+      // BroadcastChannel 不能传递 MessagePort，由可信的窗口外壳代为转发。
+      const pending = new Map();
+      function finish(id, result) {
+        const request = pending.get(id);
+        if (!request) return;
+        pending.delete(id);
+        clearTimeout(request.timer);
+        request.port.postMessage(result || {blob: null, status: 404});
+        request.port.close();
+      }
+      function cancelPending() {
+        for (const id of pending.keys()) finish(id, null);
+      }
       // 等待 iframe 首次加载完成，避免初始导航覆盖后续 srcdoc 更新。
       const loaded = new Promise((resolve) => window.addEventListener("load", resolve, { once: true }));
       let revision = ${initialUpdate.revision};
       channel.addEventListener("message", async (event) => {
         const update = event.data;
-        if (!update || update.type !== "preview:update" || typeof update.content !== "string") return;
-        if (update.targetClientId && update.targetClientId !== clientId) return;
+        if (!update || (update.targetClientId && update.targetClientId !== clientId)) return;
+        if (update.type === "preview:result") return finish(update.id, update);
+        if (update.type !== "preview:update" || typeof update.content !== "string") return;
         if (Number(update.revision) <= revision) return;
+        cancelPending();
         revision = Number(update.revision) || revision;
         await loaded;
         if (Number(update.revision) !== revision) return;
@@ -112,11 +134,19 @@ function createPreviewPageUrl(initialUpdate, channelName, locale) {
       });
       window.addEventListener("message", (event) => {
         const message = event.data;
-        if (event.source !== frame.contentWindow || message?.channel !== "preview-session" || message.type !== "navigate") return;
-        channel.postMessage({ ...message, type: "preview:navigate", clientId });
+        if (event.source !== frame.contentWindow || message?.channel !== "preview-session") return;
+        if (message.type === "resource" && event.ports[0]) {
+          const id = crypto.randomUUID();
+          pending.set(id, {port: event.ports[0], timer: setTimeout(() => finish(id, null), 30000)});
+          channel.postMessage({type: "preview:resource", clientId, id, windowRevision: revision,
+            token: message.token, revision: message.revision, url: message.url, kind: message.kind});
+        } else if (message.type === "navigate") {
+          channel.postMessage({type: "preview:navigate", clientId, windowRevision: revision, token: message.token, revision: message.revision, path: message.path, suffix: message.suffix});
+        }
       });
       channel.postMessage({ type: "preview:subscribe", clientId });
       window.addEventListener("pagehide", () => {
+        cancelPending();
         channel.postMessage({ type: "preview:unsubscribe", clientId });
         channel.close();
       }, { once: true });

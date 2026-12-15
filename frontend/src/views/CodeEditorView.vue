@@ -1454,10 +1454,15 @@ const localIsWindows = /Windows/i.test(navigator.userAgent);
 const localDialog = reactive({ visible: false, platform: localIsWindows ? 'windows' : /Android/i.test(navigator.userAgent) ? 'android' : 'unix', terminal: 'powershell', token: '', listenAddress: '127.0.0.1', port: 0, template: localIsWindows ? 'powershell' : 'sh', connection: '', copied: false });
 const localDialogElement = ref(null);
 const localStatusButton = ref(null);
-const localActiveTasks = computed(() => localExecutor.state.tasks.filter((task) => !isLocalTaskFinished(task)));
+const localActiveTasks = localExecutor.activeTasks;
 // 展开和停止请求状态只用于当前连接的界面，不进入设置或 AI 上下文。
 const localTaskUi = ref({});
 watch(() => localExecutor.state.connected, (connected) => { if (!connected) localTaskUi.value = {}; });
+// 面板隐藏时不订阅任务变化，重新打开时只恢复仍在进行的展开项。
+watch(() => {
+  if (!localDialog.visible || !localExecutor.state.connected) return null;
+  return localActiveTasks.value.filter((task) => localTaskUi.value[task.id]?.expanded).map((task) => task.id);
+}, (ids) => localExecutor.setPanel(ids !== null, ids || []));
 const localConnectionStatus = computed(() => localExecutor.state.connecting ? 'connecting' : localExecutor.state.connected ? (localExecutor.state.reachable ? 'connected' : 'unreachable') : 'disconnected');
 const localStartup = computed(() => {
   try {
@@ -7937,7 +7942,7 @@ function getAiAllToolDefinitions() {
     }, required: ["command", "commands", "high_risk", "reason"] } },
     { type: "function", name: "read_executor_task", requirements: ["executor"], description: "Read incremental output for this AI session on the original executor. Pass the previous cursor (0 to start). When completion is needed, follow status to completed, failed or cancelled and drain has_more. An empty buffer can belong to a running task. truncated/output_lost indicate missing output; decoding_loss indicates invalid UTF-8. Waiting does not terminate the task.", parameters: { type: "object", properties: { task_id: { type: "string" }, cursor: { type: "integer", minimum: 0 }, max_chars: { type: "integer", minimum: 1, maximum: AI_TOOL_OUTPUT_HARD_MAX_CHARS, description: aiToolOutputLimitDescription() + " Counts complete Unicode characters." } }, required: ["task_id"] } },
     { type: "function", name: "cancel_executor_task", requirements: ["executor"], description: "Request cancellation of an executor task belonging to this AI session. Cancellation is not complete until the returned or subsequently read status confirms it.", parameters: { type: "object", properties: { task_id: { type: "string" } }, required: ["task_id"] } },
-    { type: "function", name: "list_executor_tasks", requirements: ["executor"], description: "List retained tasks for this AI session on the current executor connection, including terminal tasks. Returns last-observed metadata and task ids, without output or output cursors. Use read_executor_task for a current snapshot; use cursor 0 if no actual previous tool-result cursor is available.", parameters: { type: "object", properties: {} } },
+    { type: "function", name: "list_executor_tasks", requirements: ["executor"], description: "List all retained tasks for this AI session on the current executor connection. Tries to refresh unfinished tasks first. Status may be stale if a refresh fails. Returns metadata and task ids without output or output cursors. Use read_executor_task for output, starting at cursor 0 if no previous tool-result cursor is available.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "get_ssh_connections", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Get SSH settings exposed to AI.", "Returns id, name, host, port, active state, command whitelist and per-connection auto_approve and auto_review states. Secrets are never returned. Use this before opening or choosing an SSH connection when the target is ambiguous."), parameters: { type: "object", properties: {} } },
     { type: "function", name: "open_ssh_connection", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Open an exposed SSH connection by id, name, or host.", "The backend SSH WebSocket performs the actual SSH connection. Reuse active connections when possible instead of reconnecting.", "Open a connection only for a task that explicitly targets or inherently depends on that remote host."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." } }, required: ["connection"] } },
     { type: "function", name: "activate_ssh_terminal", requirements: ["backend", "ssh_exposed"], description: aiToolDescription("Switch the visible editor tab to an already active exposed SSH terminal.", "This does not execute any SSH command. It requires the connection to already be active."), parameters: { type: "object", properties: { connection: { type: "string", description: "SSH setting id, name, or host." } }, required: ["connection"] } },
@@ -8124,7 +8129,7 @@ async function runAiToolCall(call, args = {}, session = getActiveAiSession(), si
       case "execute_executor_command": return okTool(await aiToolExecuteLocalCommand(args, signal, session));
       case "read_executor_task": return okTool(await localExecutor.read(args.task_id, args.cursor ?? 0, {sessionId: session.id}, signal, args.max_chars));
       case "cancel_executor_task": return okTool(await localExecutor.cancel(args.task_id, {sessionId: session.id}));
-      case "list_executor_tasks": return okTool(localExecutor.list({sessionId: session.id}));
+      case "list_executor_tasks": return okTool(await localExecutor.list({sessionId: session.id}, signal));
       case "execute_ssh_command": return okTool(await aiToolExecuteSshCommand(args, signal, session));
       case "ask_user": return okTool(await aiToolAskUser(args, signal, session));
       case "get_current_file": return okTool(aiToolGetCurrentFile());
@@ -8507,7 +8512,7 @@ function formatFileOperationError(error) {
 
 function beforeUnload(event) {
   if (!shouldConfirmLeaveEditor()) return;
-  const message = tr(localExecutor.state.tasks.some((task) => !isLocalTaskFinished(task)) ? "local.leave" : "confirm.leaveWithSsh");
+  const message = tr(localActiveTasks.value.length ? "local.leave" : "confirm.leaveWithSsh");
   event.preventDefault();
   event.returnValue = message;
   return message;
@@ -8525,7 +8530,7 @@ function hasUnsavedFiles() {
 }
 
 function shouldConfirmLeaveEditor() {
-  return ["pull", "switchBranch"].includes(gitPanel.value?.writing?.kind) || hasUnsavedFiles() || hasActiveSshSessions() || hasRunningSftpTasks() || localExecutor.state.tasks.some((task) => !isLocalTaskFinished(task));
+  return ["pull", "switchBranch"].includes(gitPanel.value?.writing?.kind) || hasUnsavedFiles() || hasActiveSshSessions() || hasRunningSftpTasks() || localActiveTasks.value.length > 0;
 }
 
 function hasRunningSftpTasks() {

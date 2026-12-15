@@ -15,7 +15,7 @@ export const codeEditorMessages = {
       codeEditor: { title: "代码编辑器", description: "基于浏览器文件访问能力的在线代码编辑器" },
     },
     codeEditor: nestMessages({
-    "local.leave": "执行端任务仍在运行。离开页面会请求取消任务。",
+    "local.leave": "执行端任务可能仍在运行。离开页面会请求取消任务。",
     "local.title": "执行器连接",
     "local.consoleHint": "命令以执行端用户权限运行，执行日志显示在启动服务的终端。",
     "local.connectionApproval": "当前连接的命令审批",
@@ -862,7 +862,7 @@ export const codeEditorMessages = {
       codeEditor: { title: "Code Editor", description: "An online editor using browser file access capabilities" },
     },
     codeEditor: nestMessages({
-    "local.leave": "Executor tasks are still running. Leaving requests task cancellation.",
+    "local.leave": "Executor tasks may still be running. Leaving requests task cancellation.",
     "local.title": "Executor connection",
     "local.consoleHint": "Commands run with the executor user privileges. Execution logs appear in the terminal running the service.",
     "local.connectionApproval": "Command approval for this connection",

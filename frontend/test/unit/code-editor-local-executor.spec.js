@@ -408,16 +408,48 @@ test('场景：拒绝本机命令授权后不提交执行任务', async ({page})
     expect(JSON.parse(result.output)).toMatchObject({ok: false, summary: expect.stringContaining('用途：验证执行器连接能力')});
 });
 
-test('场景：任务列表展示运行状态，断开取消长任务并清空列表和连接信息', async ({page}) => {
+test('场景：任务列表按面板开关和展开状态轮询，断开取消长任务并清空连接', async ({page}) => {
+    await page.clock.install();
     await setup(page, 'sleep 30', {wait_seconds: 1});
     const panel = await connect(page);
     await ask(page);
     await page.getByRole('dialog', {name: '执行命令'}).getByRole('button', {name: '执行命令'}).click();
     await expect(page.locator('.ai-message-assistant')).toContainText('本机命令请求已处理');
-    await page.getByRole('button', {name: '执行器连接', exact: true}).click();
+
+    // AI 已结束等待，单独统计面板读取，不把连接心跳算成任务查询。
+    const open = page.getByRole('button', {name: '执行器连接', exact: true});
+    let reads = 0;
+    page.on('requestfinished', (request) => {
+        if (request.method() === 'GET' && request.url().startsWith(connection.url + '/v1/tasks/')) reads++;
+    });
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 4000));
+    expect(reads).toBe(0);
+    await open.click();
+    await expect.poll(() => reads).toBe(1);
     await expect(panel.locator('.local-task')).toHaveCount(1);
     await expect(panel.locator('.local-task-status')).toHaveText('运行中');
     await expect(panel.locator('.local-task-details')).toHaveCount(0);
+    await panel.getByRole('button', {name: '展开', exact: true}).click();
+    await expect.poll(() => reads).toBe(2);
+    await page.clock.fastForward(1000);
+    await expect.poll(() => reads).toBe(3);
+    await panel.getByRole('button', {name: '收起', exact: true}).click();
+    await page.clock.fastForward(1500);
+    await expect(panel.locator('.local-task-details')).toHaveCount(0);
+    expect(reads).toBe(3);
+    await page.clock.fastForward(1500);
+    await expect.poll(() => reads).toBe(4);
+    await panel.getByRole('button', {name: '展开', exact: true}).click();
+    await expect.poll(() => reads).toBe(5);
+    await page.keyboard.press('Escape');
+    await page.clock.fastForward(4000);
+    await expect(panel).toBeHidden();
+    expect(reads).toBe(5);
+    await open.click();
+    await expect.poll(() => reads).toBe(6);
+    await expect(panel.locator('.local-task-details')).toBeVisible();
+    await page.clock.resume();
+
     const cancellation = page.waitForResponse((response) => response.url().startsWith(connection.url + '/v1/tasks/') && response.url().endsWith('/cancel'));
     await panel.getByRole('button', {name: '断开并请求取消任务'}).click();
     const response = await cancellation;
@@ -426,6 +458,20 @@ test('场景：任务列表展示运行状态，断开取消长任务并清空�
     await expect.poll(() => terminalOutput).toContain(`[${id}] 执行结束 | 状态: 已取消`);
     await expect(panel.getByRole('button', {name: '连接执行器', exact: true})).toBeVisible();
     await expect(panel.getByLabel('终端显示的连接 JSON')).toHaveValue('');
+    await expect(panel.locator('.local-task')).toHaveCount(0);
+});
+
+test('场景：任务记录失效后移出面板，不再阻止离开页面', async ({page}) => {
+    await setup(page, 'sleep 3', {wait_seconds: 0});
+    const panel = await connect(page);
+    await ask(page);
+    await page.getByRole('dialog', {name: '执行命令'}).getByRole('button', {name: '执行命令'}).click();
+    await expect(page.locator('.ai-message-assistant')).toContainText('本机命令请求已处理');
+    const blocksLeave = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', {cancelable: true})));
+    expect(await blocksLeave()).toBe(true);
+    await page.route(connection.url + '/v1/tasks/*', route => route.fulfill({status: 404, json: {error: 'Task not found'}}));
+    await page.getByRole('button', {name: '执行器连接', exact: true}).click();
+    await expect.poll(blocksLeave).toBe(false);
     await expect(panel.locator('.local-task')).toHaveCount(0);
 });
 
@@ -588,6 +634,7 @@ for (const scenario of [
 
 
 test('场景：AI Agent 顶部按钮打开配置，关闭弹窗保持连接，服务不可达时显示异常状态', async ({page}) => {
+    await page.clock.install();
     await setup(page, 'pwd');
     await expect(page.locator('.command-bar .local-status-button')).toHaveCount(0);
     await expect(page.locator('.ai-header-actions .local-status-button')).toHaveClass(/local-status-disconnected/);
@@ -599,9 +646,11 @@ test('场景：AI Agent 顶部按钮打开配置，关闭弹窗保持连接，�
     await expect(page.locator('.local-executor-dialog')).toHaveCount(0);
     await expect(page.locator('.local-status-button')).toHaveClass(/local-status-connected/);
     await page.route(connection.url + '/v1/info', (route) => route.abort());
-    await expect(page.locator('.local-status-button')).toHaveClass(/local-status-unreachable/, {timeout: 20000});
+    await page.clock.fastForward(15000);
+    await expect(page.locator('.local-status-button')).toHaveClass(/local-status-unreachable/);
     await page.unroute(connection.url + '/v1/info');
-    await expect(page.locator('.local-status-button')).toHaveClass(/local-status-connected/, {timeout: 20000});
+    await page.clock.fastForward(15000);
+    await expect(page.locator('.local-status-button')).toHaveClass(/local-status-connected/);
 });
 
 
@@ -767,7 +816,7 @@ test('场景：监听 IP 和端口修改后自动保存，刷新回填，非法�
     await dialog.getByRole('combobox', {name: '系统', exact: true}).selectOption('unix');
     await expect(dialog.getByLabel('启动命令', {exact: true})).toHaveValue(/'192\.168\.1\.25' 8321 ''/);
     await dialog.getByRole('combobox', {name: '系统', exact: true}).selectOption('windows');
-    await expect(dialog.getByLabel('启动命令', {exact: true})).toHaveValue(/-ListenAddress '192\.168\.1\.25' -Port 8321$/);
+    await expect(dialog.getByLabel('启动命令', {exact: true})).toHaveValue(/-ListenAddress '192\.168\.1\.25' -Port 8321 -Language 'zh-CN'$/);
     await page.reload();
     await page.getByRole('button', {name: 'AI 助手', exact: true}).click();
     await page.getByRole('button', {name: '执行器连接', exact: true}).click();
@@ -942,11 +991,15 @@ test('本地命令在途时打断保留任务标识与取消快照，续轮不�
     expect(['running', 'cancelling', 'cancelled', 'failed', 'completed']).toContain(result.status);
 });
 
-test('session 任务摘要跨新一轮保留真实游标，列表仅返回元数据并可续读和取消', async ({page}) => {
+test('session 任务摘要跨新一轮保留真实游标，列表刷新后仅返回元数据并可续读和取消', async ({page}) => {
     await setup(page, 'printf ABCDEFGHIJK; sleep 30');
     await page.unroute('https://api.openai.com/v1/responses');
     const turns = [];
     let first;
+    let listReads = 0;
+    page.on('request', (request) => {
+        if (turns.length === 3 && request.method() === 'GET' && request.url().startsWith(`${connection.url}/v1/tasks/${first.task_id}?`)) listReads++;
+    });
     await page.route('https://api.openai.com/v1/responses', async (route) => {
         const body = route.request().postDataJSON();
         turns.push(body);
@@ -999,6 +1052,7 @@ test('session 任务摘要跨新一轮保留真实游标，列表仅返回元数
     await page.locator('.ai-chat-form button[type="submit"]').click();
     await expect(page.locator('.ai-message-assistant').last()).toContainText('后台任务续读并取消完成。');
     expect(turns).toHaveLength(6);
+    expect(listReads).toBe(1);
 });
 
 test('场景：界面语言变化同步更新三端启动参数，Windows CMD 也保留语言', async ({page}) => {

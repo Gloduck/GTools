@@ -573,3 +573,58 @@ test('静态导入的模块缺失时预览仍能就绪并显示正文', async ({
     await expect(page.frameLocator('#preview').locator('h1')).toHaveText('正文');
     expect(await page.evaluate(() => session.getDependencies())).toContain('web/missing.js');
 });
+
+test('用户可在预览内全屏、锁定鼠标和下载文件', async ({page}) => {
+    await setup(page, [{path: 'index.html', mimeType: 'text/html', content: `
+        <button onclick="document.body.requestFullscreen()">Fullscreen</button>
+        <button onclick="document.body.requestPointerLock()">Lock</button>
+        <a download="save.txt" href="data:text/plain,game">Save</a>`}]);
+    const frame = page.frameLocator('#preview');
+    const body = frame.locator('body');
+    await frame.getByText('Fullscreen').click();
+    await expect.poll(() => body.evaluate(el => document.fullscreenElement === el)).toBe(true);
+    await body.evaluate(() => document.exitFullscreen());
+    await frame.getByText('Lock').click();
+    await expect.poll(() => body.evaluate(el => document.pointerLockElement === el)).toBe(true);
+    await body.evaluate(() => document.exitPointerLock());
+    await expect.poll(() => body.evaluate(() => document.pointerLockElement)).toBeNull();
+    const download = page.waitForEvent('download');
+    await frame.getByText('Save').click();
+    expect((await download).suggestedFilename()).toBe('save.txt');
+});
+
+test('脚本导航保留查询串和片段，重载后仍能调试并读取原始文件', async ({page}) => {
+    const html = '<h1>Next</h1><script>window.startUrl = location.search + location.hash</script>';
+    await setup(page, [
+        {path: 'site/start.html', mimeType: 'text/html', content: '<h1>Start</h1>'},
+        {path: 'site/next.html', mimeType: 'text/html', content: html},
+        {path: 'site/help.md', mimeType: 'text/markdown', content: '# Help'},
+    ]);
+    const frame = page.frameLocator('#preview');
+    const state = () => page.evaluate(() => session.getState());
+    const suffix = '?level=3&file=a%2Fb#part';
+    await frame.locator('h1').evaluate((el, suffix) => { location.href = 'next.html' + suffix; }, suffix);
+    await expect(frame.locator('h1')).toHaveText('Next');
+    await expect.poll(state).toMatchObject({ready: true, path: 'site/next.html', suffix});
+    const startUrl = () => page.evaluate(() => session.evaluate({code: 'return window.startUrl;'}));
+    expect(await startUrl()).toMatchObject({value: suffix});
+    await page.evaluate(() => session.refresh());
+    expect(await startUrl()).toMatchObject({value: suffix});
+    const historyLength = await frame.locator('h1').evaluate(el => {
+        el.textContent = 'Running';
+        location.hash = 'another';
+        return history.length;
+    });
+    await expect.poll(state).toMatchObject({suffix: '?level=3&file=a%2Fb#another'});
+    await expect(frame.locator('h1')).toHaveText('Running');
+    await page.evaluate(() => session.refresh());
+    expect(await startUrl()).toMatchObject({value: '?level=3&file=a%2Fb#another'});
+    await ready(page);
+    const beforeReplace = await page.evaluate(() => history.length);
+    expect(beforeReplace).toBeGreaterThanOrEqual(historyLength);
+    await frame.locator('h1').evaluate(() => location.replace('help.md?q=abc#help'));
+    await expect(frame.locator('h1')).toHaveText('Help');
+    await expect.poll(state).toMatchObject({ready: true, path: 'site/help.md', suffix: '?q=abc#help'});
+    expect(await page.evaluate(() => history.length)).toBe(beforeReplace);
+    expect(await frame.locator('h1').evaluate(async () => (await fetch('next.html')).text())).toBe(html);
+});

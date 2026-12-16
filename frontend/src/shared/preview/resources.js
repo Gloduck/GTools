@@ -1,18 +1,26 @@
 import {sha256} from '@noble/hashes/sha2.js';
 import {MarkdownUtils} from '../markdown-utils.js';
 
-export const PREVIEW_FRAME_SANDBOX = 'allow-forms allow-modals allow-popups allow-scripts allow-same-origin';
+export const PREVIEW_FRAME_SANDBOX = 'allow-forms allow-modals allow-popups allow-scripts allow-same-origin allow-pointer-lock allow-downloads';
 
 // 独立窗口也内联此函数，只有异源沙箱可以承载项目页面。
-export function mountPreview(frame, content) {
+export function mountPreview(frame, content, navigation) {
     if (!content) {
         frame.removeAttribute('src');
         return;
     }
     const url = new URL(content);
     if (!['https:', 'http:'].includes(url.protocol) || url.origin === location.origin) throw new Error('Invalid sandbox origin');
+    if (navigation === 'fragment') {
+        frame.contentWindow.postMessage({channel: 'preview-session', type: 'fragment', hash: url.hash}, url.origin);
+        return;
+    }
+    frame.allow = 'fullscreen ' + url.origin;
     frame.referrerPolicy = 'no-referrer';
-    frame.src = url.href;
+    // 带片段的同址刷新可能仅滚动到锚点，先加载文档，由调试桥在项目脚本前恢复片段。
+    url.hash = '';
+    if (navigation === 'replace' && frame.hasAttribute('src')) frame.contentWindow.location.replace(url.href);
+    else frame.src = url.href;
 }
 
 // 保留浏览器原生的 URL、模块和资源加载语义，只在用户脚本前安装调试桥。

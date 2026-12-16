@@ -1,20 +1,38 @@
 const adapters = {google: googleAdapter, codesandbox: codeSandboxAdapter};
 export const sandboxProviders = Object.freeze(Object.keys(adapters));
+const GOOGLE_BASE = 'https://unpkg.com/playground-elements@0.22.0/';
+const GOOGLE_COOLDOWN_MS = 5 * 60 * 1000;
+const googleRetryAfter = new Map();
 
 // 自动模式只在建立连接时降级，已运行的网页不跨源切换。
 export async function connectSandbox({provider = 'auto', baseUrl, readFile, signal, timeoutMs = 8000}) {
-    const providers = provider === 'auto' ? sandboxProviders : [provider];
+    const automatic = provider === 'auto';
+    const addresses = typeof baseUrl === 'string' ? {[automatic ? sandboxProviders[0] : provider]: baseUrl} : baseUrl;
     const failures = [];
+    let providers = automatic ? sandboxProviders : [provider];
+    let google;
+    if (providers.includes('google')) {
+        try {
+            google = sandboxBase(addresses?.google || GOOGLE_BASE, 'google').href;
+            // 冷却期间仅调整自动模式的顺序，其他服务不可用时仍能重试 Google。
+            if (automatic && Date.now() < googleRetryAfter.get(google)) providers = [...providers].reverse();
+        } catch (error) {
+            if (!automatic) throw error;
+            failures.push(error);
+            providers = providers.filter(name => name !== 'google');
+        }
+    }
     for (const name of providers) {
         signal?.throwIfAborted();
-        const address = typeof baseUrl === 'string'
-            ? (name === providers[0] ? baseUrl : undefined)
-            : baseUrl?.[name];
         try {
-            return await connect(name, address, readFile, signal, timeoutMs);
+            const address = name === 'google' ? google : addresses?.[name];
+            const session = await connect(name, address, readFile, signal, timeoutMs);
+            if (name === 'google') googleRetryAfter.delete(google);
+            return session;
         } catch (error) {
             signal?.throwIfAborted();
-            if (provider !== 'auto') throw error;
+            if (!automatic) throw error;
+            if (name === 'google') googleRetryAfter.set(google, Date.now() + GOOGLE_COOLDOWN_MS);
             failures.push(error);
         }
     }
@@ -143,11 +161,10 @@ function bindCodeSandbox(port, root, read, ready) {
 const GOOGLE_WORKER_VERSION = '09cd6a4e';
 
 function googleAdapter(address, id) {
-    const base = sandboxBase(address || 'https://unpkg.com/playground-elements@0.22.0/', 'google');
-    const scope = new URL('playground-projects/', base).href;
+    const scope = new URL('playground-projects/', address).href;
     return {
         root: scope + id + '/',
-        relay: new URL('playground-service-worker-proxy.html#playground-session-id=' + id, base),
+        relay: new URL('playground-service-worker-proxy.html#playground-session-id=' + id, address),
         init: port => ({type: 1, scope, port}),
         bind: (port, read, ready, reject) => bindGoogle(port, id, read, ready, reject),
     };

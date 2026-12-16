@@ -285,7 +285,9 @@ The code editor is available at `/codeEditor` and includes:
 - Executor connections: let AI run commands on computers or Android devices, with command approval
 - Settings URL import/export and PWA installation
 
-HTML and Markdown previews require a reachable sandbox. Auto mode tries Google Playground Elements on UNPKG, then CodeSandbox if the first connection fails. Workspace files are read on demand. Use relative paths for resources. When you close a preview, the editor tries to clear localStorage, sessionStorage and IndexedDB for the sandbox origin in the current storage partition. Google previews can share this storage.
+HTML and Markdown previews require a reachable sandbox. Auto mode tries Google Playground Elements on UNPKG, then CodeSandbox if the first connection fails. For the next 5 minutes, new previews try CodeSandbox first and fall back to Google. Selecting a provider manually bypasses this cooldown.
+
+Previews support fullscreen, pointer lock and downloads subject to browser permissions. The AI tool `preview_open` accepts paths with a query string and fragment, such as `game.html?level=3#player`. Workspace files are read on demand. Use relative paths for resources. When you close a preview, the editor tries to clear localStorage, sessionStorage and IndexedDB for the sandbox origin in the current storage partition. Google previews can share this storage.
 
 Files created or changed by AI remain in editor memory until the user reviews and saves them. Exported settings URLs may contain API keys, passwords, or private keys and must not be shared publicly.
 

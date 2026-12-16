@@ -8,6 +8,12 @@ export {normalizePreviewPath, PREVIEW_FRAME_SANDBOX} from './resources.js';
 export {createPreviewWindow} from './window.js';
 export {createPreviewViewport, PREVIEW_VIEWPORT_MAX_SIZE} from './viewport.js';
 
+// 参数和片段按原样交给浏览器，只有文件路径参与工作区查找。
+export function splitPreviewPath(value) {
+    const index = value.search(/[?#]/);
+    return index < 0 ? {path: value, suffix: ''} : {path: value.slice(0, index), suffix: value.slice(index)};
+}
+
 // readFile(path) 返回 {content, mimeType}，缺失或不可访问时返回 null；stat(path) 可选。
 export function createPreviewSession(input) {
     let files = Array.isArray(input) ? fileMap(input) : null;
@@ -29,8 +35,8 @@ export function createPreviewSession(input) {
         closing = disposeSandbox(previous);
         return closing;
     }
-    function mount(value = '') {
-        if (frame) mountPreview(frame, value);
+    function mount(value = '', navigation) {
+        if (frame) mountPreview(frame, value, navigation);
     }
     const listeners = new Set(), pending = new Map();
     // 三类记录独立滚动，频繁的普通日志不会挤掉错误。每次渲染使用新的缓冲区。
@@ -89,7 +95,7 @@ export function createPreviewSession(input) {
         return {path, suffix, revision, documentRevision, content,
             provider: sandbox?.provider ?? null, sandboxOrigin: sandbox ? new URL(sandbox.root).origin : null, ready, pageState: pageState ? {...pageState} : null, error, disposed, attached: Boolean(frame), capture: capture.getState(), ...viewportState(), viewportRevision};
     }
-    function publish() { for (const listener of listeners) listener(getState()); }
+    function publish(navigation) { for (const listener of listeners) listener(getState(), navigation); }
     function assertLive() { if (disposed) throw new Error('Preview session is disposed'); }
     function bindViewport() {
         if (!viewportContainer) return;
@@ -144,7 +150,7 @@ export function createPreviewSession(input) {
             check();
         });
     }
-    function rebuild(reusable) {
+    function rebuild(reusable, navigation) {
         assertLive();
         if (!reusable) checks = Promise.resolve();
         // 同一工作区内跳转和刷新复用原来源，关闭、切换工作区或更换服务才释放连接。
@@ -154,7 +160,7 @@ export function createPreviewSession(input) {
         }
         resources?.dispose();
         resources = createPreviewResources(source, reusable);
-        rendering = render(resources);
+        rendering = render(resources, navigation);
         return rendering;
     }
 
@@ -207,7 +213,7 @@ export function createPreviewSession(input) {
         }
     }
 
-    async function render(currentResources) {
+    async function render(currentResources, navigation) {
         if (!viewport) bindViewport();
         invalidate();
         const current = revision;
@@ -225,15 +231,15 @@ export function createPreviewSession(input) {
             await prepareSandbox(currentResources);
             if (resources !== currentResources || disposed) return getState();
             const {root} = sandbox;
-            const args = JSON.stringify([token, current, root]).replaceAll('<', '\\u003c');
-            const documentFile = sandboxDocument(entry, `(${previewBridge.toString()})(...${args});`);
+            content = root + path.split('/').map(encodeURIComponent).join('/') + suffix;
             sandbox.read = file => {
                 if (resources !== currentResources) return null;
-                return file === entry.path ? documentFile : read(file);
+                if (file !== entry.path) return read(file);
+                const args = JSON.stringify([token, current, root, new URL(content).hash]).replaceAll('<', '\\u003c');
+                return sandboxDocument(entry, `(${previewBridge.toString()})(...${args});`);
             };
-            content = root + path.split('/').map(encodeURIComponent).join('/') + suffix;
-            mount(content);
-            publish();
+            mount(content, navigation);
+            publish(navigation);
         } catch (failure) {
             if (resources !== currentResources || disposed) return getState();
             disconnect();
@@ -253,20 +259,29 @@ export function createPreviewSession(input) {
         }
         return getState();
     }
-    // 只接受当前预览文档发来的导航请求。
-    function acceptsDocument(message) {
-        return Boolean(resources && message.token === token && message.revision === documentRevision);
+    // 内嵌预览与独立窗口共享导航，页内锚点变化只同步位置，保留页面运行状态。
+    function navigate(message) {
+        if (!resources || message.token !== token || message.revision !== documentRevision) return;
+        const {navigation} = message;
+        if (navigation === 'fragment') {
+            const hash = message.suffix;
+            if (!content || typeof hash !== 'string' || (hash && !hash.startsWith('#')) || new URL(content).hash === hash) return;
+            suffix = suffix.split('#')[0] + hash;
+            content = content.split('#')[0] + hash;
+            mount(content, navigation);
+            publish(navigation);
+        } else if (source.onNavigate) {
+            source.onNavigate(message.path, message.suffix, navigation);
+        } else {
+            session.open(message.path + (message.suffix || ''), navigation).catch(() => {});
+        }
     }
     function receive(event) {
         const message = event.data;
         if (!frame || event.source !== frame.contentWindow || message?.token !== token || message.revision !== revision) return;
         if (message.channel !== 'preview-session' || !sandbox || event.origin !== new URL(sandbox.root).origin) return;
         if (message.pageState) pageState = {...message.pageState};
-        if (message.type === 'navigate') {
-            if (source.onNavigate) return source.onNavigate(message.path, message.suffix);
-            session.open(message.path + (message.suffix || '')).catch(() => {});
-            return;
-        }
+        if (message.type === 'navigate') return navigate(message);
         if (message.type === 'ready') { ready = true; publish(); }
         if (message.type === 'page-state') publish();
         if (message.type === 'response' && JSON.stringify(message.result)?.length <= 30000) pending.get(message.id)?.resolve(message.result);
@@ -367,18 +382,18 @@ export function createPreviewSession(input) {
             }
             return rebuild();
         },
-        open(next) {
+        open(next, navigation) {
             assertLive();
-            const index = String(next).search(/[?#]/);
-            path = normalizePreviewPath(index < 0 ? next : next.slice(0, index));
-            suffix = index < 0 ? '' : next.slice(index);
-            return rebuild();
+            const target = splitPreviewPath(String(next));
+            path = normalizePreviewPath(target.path);
+            suffix = target.suffix;
+            return rebuild(undefined, navigation);
         },
         refresh: () => rebuild(),
         checkChanges: () => checkChanges(),
         notifyChanges: paths => checkChanges(new Set(paths.map(normalizePreviewPath))),
         getDependencies: () => resources?.dependencies() || [],
-        acceptsDocument,
+        navigate,
         invalidateFile: path => resources?.invalidateFile(path),
         inspect: (options) => request('inspect', options),
         evaluate(options) {

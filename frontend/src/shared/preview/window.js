@@ -2,7 +2,6 @@ import {mountPreview, PREVIEW_FRAME_SANDBOX} from './resources.js';
 
 // 独立窗口复用当前沙箱，宿主只同步页面地址和导航事件。
 export function createPreviewWindow(session, {
-    onNavigate = (path, suffix) => session.open(path + suffix),
     onClientsChanged = () => {},
     onUrlChanged = () => {},
     getLocale = () => 'en',
@@ -28,8 +27,8 @@ export function createPreviewWindow(session, {
                 clients.add(message.clientId);
                 if (latest) channel.postMessage({...latest, targetClientId: message.clientId});
                 onClientsChanged(clients.size);
-            } else if (message.type === 'preview:navigate' && clients.has(message.clientId) && message.windowRevision === latest?.revision && session.acceptsDocument(message)) {
-                void Promise.resolve(onNavigate(message.path, message.suffix || '')).catch(() => {});
+            } else if (message.type === 'preview:navigate' && clients.has(message.clientId) && message.windowRevision === latest?.revision) {
+                session.navigate(message);
             } else if (message.type === 'preview:unsubscribe') {
                 clients.delete(message.clientId);
                 onClientsChanged(clients.size);
@@ -49,7 +48,7 @@ export function createPreviewWindow(session, {
         clear();
     }
 
-    const unsubscribe = session.subscribe((state) => {
+    const unsubscribe = session.subscribe((state, navigation) => {
         if (!state.path || state.error || !state.sandboxOrigin) {
             if (latest) reset();
             return;
@@ -59,7 +58,7 @@ export function createPreviewWindow(session, {
         if (latest?.documentRevision === state.documentRevision && latest.content === state.content && latest.path === state.path && latest.suffix === state.suffix) return;
         latest = {type: 'preview:update', content: state.content, documentRevision: state.documentRevision, title: state.path.split('/').pop(), path: state.path, suffix: state.suffix, revision: ++revision};
         replaceUrl(createPreviewPageUrl(latest, channelName, getLocale()));
-        getChannel()?.postMessage(latest);
+        getChannel()?.postMessage({...latest, navigation});
     });
 
     return {
@@ -108,13 +107,13 @@ function createPreviewPageUrl(initialUpdate, channelName, locale) {
         const title = typeof update.title === "string" ? update.title : document.title;
         document.title = title;
         frame.title = title;
-        mount(frame, update.content);
+        mount(frame, update.content, update.navigation);
       });
       window.addEventListener("message", (event) => {
         const message = event.data;
         if (event.source !== frame.contentWindow || message?.channel !== "preview-session") return;
         if (message.type === "navigate") {
-          channel.postMessage({type: "preview:navigate", clientId, windowRevision: revision, token: message.token, revision: message.revision, path: message.path, suffix: message.suffix});
+          channel.postMessage({type: "preview:navigate", clientId, windowRevision: revision, token: message.token, revision: message.revision, path: message.path, suffix: message.suffix, navigation: message.navigation});
         }
       });
       channel.postMessage({ type: "preview:subscribe", clientId });

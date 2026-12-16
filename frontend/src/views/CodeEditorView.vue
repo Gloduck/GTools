@@ -1206,7 +1206,7 @@ import {
   normalizeFilePath,
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
-import { createPreviewSession, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
+import { createPreviewSession, splitPreviewPath, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
 import { sandboxProviders } from "@/shared/preview/sandbox.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
 import { NetworkLimit } from "@/shared/network-limit.js";
@@ -1951,7 +1951,7 @@ function togglePreview() {
   }
 }
 
-function openPreview(file = activeTextFile.value) {
+function openPreview(file = activeTextFile.value, suffix = "") {
   const type = getPreviewType(file);
   if (!file || !type) return;
   previewTargetSerial += 1;
@@ -1959,7 +1959,7 @@ function openPreview(file = activeTextFile.value) {
   previewSyncSerial = ++previewRenderSerial;
   previewOwnerPath.value = file.path;
   previewPath.value = file.path;
-  previewUrlSuffix.value = "";
+  previewUrlSuffix.value = suffix;
   previewType.value = type;
   previewVisible.value = true;
   void updatePreviewContent({ force: true });
@@ -2004,7 +2004,6 @@ let previewTargetSerial = 0;
 let previewRenderPromise = Promise.resolve();
 let previewRenderError = "";
 const previewWindow = createPreviewWindow(previewSession, {
-  onNavigate: navigatePreviewDocument,
   onClientsChanged: (count) => {
     if (!previewPaneVisible.value && !count) clearPreviewContent();
   },
@@ -2061,7 +2060,7 @@ function updatePreviewContent(options) {
   });
 }
 
-async function renderPreviewContent({ force = false, paths } = {}) {
+async function renderPreviewContent({ force = false, paths, navigation } = {}) {
   const serial = ++previewRenderSerial;
   const workspace = captureWorkspace();
   const path = previewPath.value;
@@ -2075,7 +2074,7 @@ async function renderPreviewContent({ force = false, paths } = {}) {
     if (!isCurrentWorkspace(workspace) || previewPath.value !== path || previewUrlSuffix.value !== suffix) return;
     if (!previewPaneVisible.value && !previewWindow.getClientCount()) return;
     const state = previewSession.getState();
-    if (force || state.path !== path || state.suffix !== suffix) await previewSession.open(path + suffix);
+    if (force || state.path !== path || state.suffix !== suffix) await previewSession.open(path + suffix, navigation);
     else if (paths) await previewSession.notifyChanges(paths);
     else await previewSession.checkChanges();
   } finally {
@@ -2123,7 +2122,7 @@ async function readPreviewResource(path) {
   };
 }
 
-function navigatePreviewDocument(path, suffix = "") {
+function navigatePreviewDocument(path, suffix = "", navigation) {
   try {
     const normalized = normalizePreviewFilePath(path);
     const file = previewResourceNode(normalized);
@@ -2134,7 +2133,7 @@ function navigatePreviewDocument(path, suffix = "") {
     previewPath.value = normalized;
     previewUrlSuffix.value = /^[?#]/.test(String(suffix || "")) ? String(suffix) : "";
     previewType.value = type;
-    void updatePreviewContent({ force: true });
+    void updatePreviewContent({ force: true, navigation });
   } catch (error) {
     reportError("error.openFile", error);
   }
@@ -7882,7 +7881,7 @@ function getAiAllToolDefinitions() {
     { type: "function", name: "read_files", requirements: ["workspace"], description: "Read 1–20 workspace text files including unsaved edits. Each result has its actual line range and next_cursor. Resume with cursors or read_file.", parameters: { type: "object", properties: { paths: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_READ_FILES, items: { type: "string" } }, offset: { type: "integer", minimum: 1, description: "First line per file (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines per file." }, cursors: { type: "object", additionalProperties: { type: "string" }, description: "Map requested paths to their next_cursor. Omit offset and limit when continuing." }, max_chars_per_file: fileReadCharLimit }, required: ["paths"] } },
     { type: "function", name: "read_image", requirements: ["workspace"], description: aiToolDescription("Read an image file and attach it to the next model turn for visual analysis.", "Use this for screenshots, diagrams, mockups, and other workspace image files. Do not use it for non-image files or oversized images."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
     { type: "function", name: "preview_get_state", description: "Read the visible internal preview's path, revision, bridge, page_state and sharing status. An attached bridge can precede DOMContentLoaded or window.load; application resources can still be loading after window.load.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Preview HTML or Markdown with unsaved edits. Requires an available sandbox service. Workspace resources load on demand via relative URLs. Root-relative paths depend on the provider. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
+    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Preview HTML or Markdown with unsaved edits. Requires an available sandbox service. Workspace resources load on demand via relative URLs. Root-relative paths depend on the provider. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative file path, optionally with a query string and fragment." } }, required: ["path"] } },
     { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Reload the visible preview from current workspace content, including unsaved edits. Temporary DOM and script changes reset.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "preview_set_viewport", requirements: ["preview"], description: "Set the visible preview's layout size without reloading, or use reset to follow its container. Returns CSS viewport, displayed size and scale. Screenshots capture the scaled panel. Device hardware, input and user agent stay as configured.", parameters: { type: "object", properties: {
       width: { type: "integer", minimum: 1, maximum: PREVIEW_VIEWPORT_MAX_SIZE, description: "Layout width in CSS pixels; required unless reset=true." },
@@ -8256,20 +8255,23 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   }[name];
   if (records && args.since !== undefined && (typeof args.since !== "number" || !Number.isFinite(args.since) || args.since < 0)) throw new Error("since must be a nonnegative Unix timestamp in milliseconds");
 
-  let destination = "";
+  let destination = "", suffix = "";
   const hasScreenshotPath = args.path !== undefined && !(typeof args.path === "string" && !args.path.trim());
   if (name === "preview_open" || (name === "preview_screenshot" && hasScreenshotPath)) {
     // normalizeWorkspacePath 会去掉根斜线，必须先拒绝绝对路径和 URL。
-    const rawPath = typeof args.path === "string" ? decodeWorkspacePath(args.path).trim() : "";
+    const input = typeof args.path === "string" ? args.path : "";
+    const target = name === "preview_open" ? splitPreviewPath(input) : { path: input, suffix: "" };
+    const rawPath = decodeWorkspacePath(target.path).trim();
     if (!rawPath || /^(?:[\\/]|[a-z][a-z\d+.-]*:)/i.test(rawPath)) throw new Error("path must be workspace-relative, not an absolute path or URL");
-    destination = normalizeWorkspacePath(args.path);
+    destination = normalizeWorkspacePath(target.path);
+    suffix = target.suffix;
     if (name === "preview_screenshot" && !/\.png$/i.test(destination)) throw new Error("Screenshot path must end in .png");
   }
   if (name === "preview_open") {
     const file = await awaitAiPreviewOperation(ensureFileState(destination, { closed: true, workspace }), signal);
     assertTarget();
     if (file.deleted || !getPreviewType(file)) throw new Error(`File is not previewable: ${destination}`);
-    openPreview(file);
+    openPreview(file, suffix);
     targetSerial = previewTargetSerial;
   }
   await awaitAiPreviewOperation(nextTick(), signal);

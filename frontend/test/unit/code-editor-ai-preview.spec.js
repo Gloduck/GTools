@@ -143,6 +143,24 @@ test('预览工具无需共享即可检查和执行，未授权截图明确失�
     expect(refreshed.results[2].value).toEqual({title: 'Original', version: 'unsaved'});
 });
 
+test('AI 打开和刷新预览时保留查询串与片段，不把编码参数解析为文件路径', async ({page}) => {
+    const ai = await setup(page);
+    const search = '?next=..%2Fassets%2Fother.html%3Fx%3D1%23part&value=a%252Fb';
+    const hash = '#/menu?step=2%23end';
+    const locationProbe = ['preview_evaluate', {
+        code: 'return {file: location.pathname.split("/").pop(), search: location.search, hash: location.hash};',
+    }];
+    const {results} = await ai.run([
+        ['preview_open', {path: 'index.html' + search + hash}],
+        locationProbe,
+        ['preview_refresh'],
+        locationProbe,
+    ]);
+    expect(results.every(result => result.ok)).toBe(true);
+    expect(results[1].value).toEqual({file: 'index.html', search, hash});
+    expect(results[3].value).toEqual(results[1].value);
+});
+
 test('可选预览数值 null 使用默认值，自由 JSON 保留 null', async ({page}) => {
     const ai = await setup(page);
     const {results} = await ai.run([

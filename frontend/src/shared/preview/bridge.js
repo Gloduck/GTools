@@ -1,5 +1,6 @@
 // 此函数会被序列化后注入沙箱，不通过闭包引用宿主对象。
-export function previewBridge(token, revision, root) {
+export function previewBridge(token, revision, root, hash) {
+    if (hash) history.replaceState(history.state, '', hash);
     let domContentLoaded = false, loadEventFired = false;
     const injectedLines = document.currentScript.textContent.split('\n').length - 1;
     const snapshot = () => ({readyState: document.readyState, domContentLoaded, loadEventFired, observedAt: Date.now()});
@@ -67,7 +68,12 @@ export function previewBridge(token, revision, root) {
     addEventListener('unhandledrejection', (event) => log('unhandledrejection', event.reason));
     addEventListener('message', async (event) => {
         const request = event.data;
-        if (event.source !== parent || request?.channel !== 'preview-session' || request.token !== token || request.revision !== revision || request.type !== 'request') return;
+        if (event.source !== parent || request?.channel !== 'preview-session') return;
+        if (request.type === 'fragment') {
+            if (location.hash !== request.hash) location.hash = request.hash;
+            return;
+        }
+        if (request.token !== token || request.revision !== revision || request.type !== 'request') return;
         try {
             let value;
             if (request.method === 'evaluate') {
@@ -106,18 +112,29 @@ export function previewBridge(token, revision, root) {
             send({type: 'response', id: request.id, result: {ok: false, error: bound(error)}});
         }
     });
-    document.addEventListener('click', (event) => {
-        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        const anchor = event.target.closest?.('a[href]');
-        if (!anchor || anchor.hasAttribute('download') || anchor.getAttribute('href').startsWith('#')) return;
-        const url = new URL(anchor.getAttribute('href'), document.baseURI);
+    // 跨文档导航统一交给宿主，确保新页面也能接入调试桥。页内锚点仍由浏览器处理。
+    function navigate(event, url) {
         if (!url.href.startsWith(root) || !/\.(?:html?|md|markdown|mdx)$/i.test(url.pathname)) return;
         let path;
         try { path = decodeURIComponent(url.pathname.slice(new URL(root).pathname.length)); }
         catch { return; }
         event.preventDefault();
-        send({type: 'navigate', path, suffix: url.search + url.hash});
-    }, true);
+        send({type: 'navigate', path, suffix: url.search + url.hash, navigation: event.navigationType});
+    }
+    addEventListener('hashchange', () => send({type: 'navigate', navigation: 'fragment', suffix: location.hash}));
+    window.navigation?.addEventListener('navigate', event => {
+        if (!event.cancelable || !event.canIntercept || event.defaultPrevented || event.destination.sameDocument ||
+            event.downloadRequest != null || event.formData) return;
+        navigate(event, new URL(event.destination.url));
+    });
+    // 新窗口链接不会触发当前页面的 navigate，和旧浏览器一样通过点击处理工作区链接。
+    document.addEventListener('click', event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        const anchor = event.target.closest?.('a[href]');
+        if (!anchor || (window.navigation && !anchor.target) || anchor.hasAttribute('download')) return;
+        const href = anchor.getAttribute('href');
+        if (!href.startsWith('#')) navigate(event, new URL(href, document.baseURI));
+    });
     // 只观测请求，不替换 Request 或改写响应。
     function track(input, method, kind) {
         const start = performance.now();

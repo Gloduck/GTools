@@ -115,3 +115,19 @@ test('首次文档的脚本仍在加载时，独立窗口直接导航到最新�
         await context.unrouteAll({behavior: 'wait'});
     }
 });
+
+test('独立窗口授予预览权限并将脚本导航同步到宿主', async ({page}) => {
+    await setup(page);
+    const opened = page.waitForEvent('popup');
+    await page.getByRole('link', {name: 'Open', exact: true}).click();
+    const popup = await opened;
+    const frame = popup.frameLocator('iframe');
+    await expect(popup.locator('iframe')).toHaveAttribute('sandbox', /allow-pointer-lock/);
+    await expect(popup.locator('iframe')).toHaveAttribute('sandbox', /allow-downloads/);
+    expect(await frame.locator('h1').evaluate(() => document.fullscreenEnabled)).toBe(true);
+    await frame.locator('h1').evaluate(() => location.assign('next.html?mode=play#target'));
+    await expect(frame.locator('h1')).toHaveText('Next page');
+    expect(await page.evaluate(() => session.getState())).toMatchObject({path: 'next.html', suffix: '?mode=play#target'});
+    await popup.close();
+    await page.evaluate(() => { previewWindow.dispose(); return session.dispose(); });
+});

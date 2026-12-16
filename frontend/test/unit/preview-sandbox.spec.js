@@ -67,18 +67,65 @@ test('自动模式在 Google 连接超时后释放代理，仅保留 CodeSandbox
     await page.evaluate(() => session.destroy());
 });
 
+async function connectOnce(page, provider = 'auto') {
+    return page.evaluate(async provider => {
+        const session = await connect({provider, timeoutMs: 800});
+        session.destroy();
+        return session.provider;
+    }, provider);
+}
+
+// 保持代理地址相同，只让第一次握手失败，避免把切换服务地址当成冷却行为。
+async function failNextHandshake(page, path) {
+    await page.route(url => url.pathname.endsWith(path), route =>
+        route.fulfill({contentType: 'text/html', body: '<!doctype html>'}), {times: 1});
+}
+
+test('自动连接失败后五分钟内优先 CodeSandbox，到期恢复 Google', async ({page}) => {
+    // 固定日期即可覆盖冷却边界，握手超时仍使用真实定时器。
+    const start = Date.now();
+    await page.clock.setFixedTime(start);
+    await failNextHandshake(page, 'proxy.html');
+    expect(await connectOnce(page)).toBe('codesandbox');
+    await page.clock.setFixedTime(start + 299999);
+    expect(await connectOnce(page)).toBe('codesandbox');
+    await page.clock.setFixedTime(start + 300000);
+    expect(await connectOnce(page)).toBe('google');
+});
+
+test('冷却期间 CodeSandbox 不可用仍会尝试 Google', async ({page}) => {
+    const attempts = [];
+    page.on('request', request => {
+        if (request.isNavigationRequest()) attempts.push(request.url().includes('__csb_relay') ? 'codesandbox' : 'google');
+    });
+    await failNextHandshake(page, 'proxy.html');
+    expect(await connectOnce(page)).toBe('codesandbox');
+    await failNextHandshake(page, '/__csb_relay/');
+    expect(await connectOnce(page)).toBe('google');
+    expect(attempts).toEqual(['google', 'codesandbox', 'codesandbox', 'google']);
+});
+
+test('手动指定 Google 不受自动模式的冷却限制', async ({page}) => {
+    await failNextHandshake(page, 'proxy.html');
+    expect(await connectOnce(page)).toBe('codesandbox');
+    expect(await connectOnce(page, 'google')).toBe('google');
+});
+
 test('并行初始化期间取消一个请求不会触发回退或释放其他会话', async ({page}) => {
+    await failNextHandshake(page, 'proxy.html');
     await page.evaluate(async () => {
         window.controller = new AbortController();
-        window.pending = connect({google: 'http://127.0.0.1:22081/silent/', signal: controller.signal}).catch(error => error.name);
-        window.session = await connect({provider: 'google'});
+        window.pending = connect({signal: controller.signal}).catch(error => error.name);
     });
+    await expect(page.locator('iframe')).toHaveCount(1);
+    await page.evaluate(async () => { window.session = await connect({provider: 'google'}); });
     await expect(page.locator('iframe')).toHaveCount(2);
     expect(await page.evaluate(() => { controller.abort(); return pending; })).toBe('AbortError');
     await expect(page.locator('iframe')).toHaveCount(1);
     const frame = page.frames().find(item => item.parentFrame());
     expect(await frame.evaluate(async () => (await read('empty.js')).status)).toBe(200);
     await page.evaluate(() => session.destroy());
+    expect(await connectOnce(page)).toBe('google');
 });
 
 test('禁止使用编辑器自身的地址作为 Google 沙箱', async ({page}) => {

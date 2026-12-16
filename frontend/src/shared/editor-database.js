@@ -48,8 +48,9 @@ export class EditorDatabase {
       if (id !== undefined) record.id = id;
       const database = await this.open();
       const transaction = database.transaction(WORKSPACE_STORE_NAME, "readwrite");
-      transaction.objectStore(WORKSPACE_STORE_NAME).put(record);
+      const saved = transaction.objectStore(WORKSPACE_STORE_NAME).put(record);
       await waitForTransaction(transaction);
+      return saved.result;
     };
     // 跨标签页串行完成身份比较和写入，防止重复添加。
     if (navigator.locks) return navigator.locks.request("browser-code-editor:remember-workspace", save);

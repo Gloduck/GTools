@@ -1,4 +1,5 @@
 import {PREVIEW_FRAME_SANDBOX} from './resources.js';
+import {storageHostScript} from './storage-bridge.js';
 
 // 会话仍由调用方管理；销毁此辅助对象不会清空已加载的独立窗口。
 export function createPreviewWindow(session, {
@@ -64,7 +65,7 @@ export function createPreviewWindow(session, {
         // 会话重建期间保留上一份完整文档。
         if (!state.content || state.error) return;
         if (latest?.content === state.content && latest.path === state.path && latest.suffix === state.suffix) return;
-        latest = {type: 'preview:update', content: state.content, title: state.path.split('/').pop(), path: state.path, suffix: state.suffix, revision: ++revision};
+        latest = {type: 'preview:update', content: state.content, storage: session.getStorageConfig?.(), title: state.path.split('/').pop(), path: state.path, suffix: state.suffix, revision: ++revision};
         replaceUrl(createPreviewPageUrl(latest, channelName, getLocale()));
         getChannel()?.postMessage(latest);
     });
@@ -94,10 +95,15 @@ function createPreviewPageUrl(initialUpdate, channelName, locale) {
   <style>html,body,iframe{width:100%;height:100%;margin:0;border:0}body{overflow:hidden;background:#fff}iframe{display:block}</style>
 </head>
 <body>
-  <iframe title="${escapeAttribute(initialUpdate.title)}" sandbox="${PREVIEW_FRAME_SANDBOX}" srcdoc="${escapeAttribute(initialUpdate.content)}"></iframe>
+  <iframe title="${escapeAttribute(initialUpdate.title)}" sandbox="${PREVIEW_FRAME_SANDBOX}" data-content="${escapeAttribute(initialUpdate.content)}"></iframe>
   <script>
     (() => {
       const frame = document.querySelector("iframe");
+      const mount = ${storageHostScript()};
+      let storage = ${JSON.stringify(initialUpdate.storage || null).replaceAll('<', '\\u003c')};
+      let release = mount(frame, frame.dataset.content, storage);
+      delete frame.dataset.content;
+      window.addEventListener("pagehide", () => release?.(), {once: true});
       if (!("BroadcastChannel" in window)) return;
       const channel = new BroadcastChannel(${JSON.stringify(channelName)});
       const clientId = crypto.randomUUID();
@@ -125,12 +131,19 @@ function createPreviewPageUrl(initialUpdate, channelName, locale) {
         if (Number(update.revision) <= revision) return;
         cancelPending();
         revision = Number(update.revision) || revision;
+        release?.();
+        release = null;
+        if (!update.content && storage) {
+          // 独立窗口有自己的 sessionStorage，重置时一并结束旧会话。
+          for (const key of Object.keys(sessionStorage)) if (key.startsWith(storage.session)) sessionStorage.removeItem(key);
+        }
+        storage = update.storage;
         await loaded;
         if (Number(update.revision) !== revision) return;
         const title = typeof update.title === "string" ? update.title : document.title;
         document.title = title;
         frame.title = title;
-        frame.srcdoc = update.content;
+        release = mount(frame, update.content, update.storage);
       });
       window.addEventListener("message", (event) => {
         const message = event.data;

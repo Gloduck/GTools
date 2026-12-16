@@ -861,6 +861,9 @@
               <button type="button" class="icon-button" :disabled="previewCapture.status === 'requesting'" :title="tr(previewCapture.status === 'active' ? 'preview.stopCapture' : 'preview.startCapture')" :aria-label="tr(previewCapture.status === 'active' ? 'preview.stopCapture' : 'preview.startCapture')" @click="togglePreviewCapture">
                 <span :class="['codicon', previewCapture.status === 'active' ? 'codicon-debug-stop' : 'codicon-device-camera']" aria-hidden="true"></span>
               </button>
+              <button type="button" class="icon-button preview-storage-button" :title="tr('preview.storageTitle')" :aria-label="tr('preview.storageTitle')" @click="openStorageDialog">
+                <span class="codicon codicon-database" aria-hidden="true"></span>
+              </button>
               <a v-if="previewPageUrl" class="icon-button preview-external-link" :href="previewPageUrl" target="_blank" rel="noopener noreferrer" :title="tr('preview.openNewTab')" :aria-label="tr('preview.openNewTab')">
                 <span class="codicon codicon-link-external" aria-hidden="true"></span>
               </a>
@@ -956,6 +959,56 @@
         <button type="button" role="menuitem" @click="openGitFile(gitFileMenu.file, 'disk')">{{ tr('git.disk') }}</button>
         <button v-if="gitPanel?.disk === fileSession?.fileSystem" type="button" role="menuitem" @click="openGitFile(gitFileMenu.file, 'draft')">{{ tr('git.draft') }}</button>
       </template>
+    </div>
+    <div v-if="storageDialog.visible" class="editor-dialog-backdrop" role="presentation" @click.self="storageDialog.visible = false">
+      <section class="editor-dialog preview-storage-dialog" role="dialog" aria-modal="true" aria-labelledby="preview-storage-title" @keydown.esc.prevent.stop="storageDialog.visible = false">
+        <div class="editor-dialog-header">
+          <span class="codicon codicon-database" aria-hidden="true"></span>
+          <h2 id="preview-storage-title">{{ tr('preview.storageTitle') }}</h2>
+          <button class="icon-button" :aria-label="tr('action.close')" @click="storageDialog.visible = false"><span class="codicon codicon-close"></span></button>
+        </div>
+        <p class="editor-dialog-message">{{ tr('preview.storageHint') }}</p>
+        <div class="editor-dialog-input-row preview-storage-filter">
+          <input ref="storageSearch" v-model.trim="storageDialog.search" type="search" :placeholder="tr('preview.storageSearch')" :aria-label="tr('preview.storageSearch')" />
+          <select v-model="storageDialog.order" :aria-label="tr('preview.storageOrder')">
+            <option v-for="option in ['recent', 'largest', 'oldest']" :key="option" :value="option">{{ tr('preview.' + option) }}</option>
+          </select>
+        </div>
+        <div class="preview-storage-list">
+          <div class="preview-storage-head">
+            <input type="checkbox" :disabled="!storageRows.length" :checked="storageRows.length > 0 && selectedSpaces.length === storageRows.length" :indeterminate="selectedSpaces.length > 0 && selectedSpaces.length < storageRows.length" :aria-label="tr('preview.selectAll')" @change="storageDialog.selected = $event.target.checked ? storageRows.map(row => row.id) : []" />
+            <span>{{ tr('preview.directory') }}</span>
+            <span class="storage-date">{{ tr('preview.lastUsed') }}</span>
+            <span class="storage-size">{{ tr('preview.estimated') }}</span>
+          </div>
+          <p v-if="storageDialog.loading || !storageRows.length" role="status">{{ tr(storageDialog.loading ? 'preview.loading' : 'preview.empty') }}</p>
+          <div v-for="row of storageRows" v-else :key="row.id" class="preview-storage-row">
+            <input v-model="storageDialog.selected" type="checkbox" :value="row.id" :aria-label="row.label" />
+            <button class="storage-folder" :aria-expanded="storageDialog.expanded.has(row.id)" :title="row.label" @click="toggleStorageDetails(row.id)">
+              <span class="codicon" :class="storageDialog.expanded.has(row.id) ? 'codicon-chevron-down' : 'codicon-chevron-right'"></span>
+              <strong>{{ row.name }}</strong>
+              <small v-if="row.id === currentStorageId">{{ tr('preview.current') }}</small>
+              <span>{{ row.parent }}</span>
+            </button>
+            <span class="storage-date">{{ row.date }}</span>
+            <span class="storage-size">{{ FileUtils.formatFileSize(row.bytes) }}</span>
+            <button class="icon-button preview-storage-remove" :title="tr('preview.clear')" :aria-label="tr('preview.clear') + ' ' + row.label" :disabled="storageDialog.busy" @click="clearPreviewStorage([row])">
+              <span class="codicon codicon-trash"></span>
+            </button>
+            <div v-if="storageDialog.expanded.has(row.id)" class="storage-details">
+              <span>IndexedDB {{ FileUtils.formatFileSize(row.dbBytes) }}</span>
+              <span>localStorage {{ FileUtils.formatFileSize(row.localBytes) }}</span>
+            </div>
+          </div>
+        </div>
+        <p v-if="storageDialog.blocked" role="status">{{ tr('preview.storageBlocked') }}</p>
+        <p v-if="storageDialog.error" role="alert">{{ storageDialog.error }}</p>
+        <div class="editor-dialog-actions">
+          <span>{{ storageTotal }}</span>
+          <button @click="storageDialog.visible = false">{{ tr('action.close') }}</button>
+          <button class="primary danger preview-storage-clear" :disabled="storageDialog.busy || !selectedSpaces.length" @click="clearPreviewStorage(selectedSpaces)">{{ tr(storageDialog.busy ? 'preview.clearing' : 'preview.clearSelected') }}</button>
+        </div>
+      </section>
     </div>
     <div v-if="dialogState.visible" class="editor-dialog-backdrop" role="presentation" @click.self="dialogState.closeOnBackdrop && cancelDialog()">
       <form class="editor-dialog" role="dialog" aria-modal="true" aria-labelledby="editor-dialog-title" @submit.prevent="confirmDialog" @keydown.esc.prevent.stop="cancelDialog" @click.stop>
@@ -1203,6 +1256,7 @@ import {
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
 import { createPreviewSession, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
+import { createPreviewStorage } from "@/shared/preview/storage.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
 import { NetworkLimit } from "@/shared/network-limit.js";
 import { enableEditorPwa } from "@/shared/pwa-install.js";
@@ -1429,12 +1483,51 @@ const activePath = ref("");
 const activeDiffPath = ref("");
 const previewVisible = ref(false);
 const previewPageUrl = ref("");
+const editorDatabase = markRaw(new EditorDatabase());
+let localWorkspaceId;
+const previewStorage = createPreviewStorage({
+  workspace: async () => ({ name: rootName.value, id: rootKind.value === "opfs" ? "opfs" : await localWorkspaceId }),
+});
 const previewSession = createPreviewSession({
+  storage: previewStorage,
   readFile: readPreviewResource,
   stat: statPreviewResource,
   onNavigate: navigatePreviewDocument,
   maxFiles: WORKSPACE_REFERENCE_FILE_LIMIT,
   get maxBytes() { return fileSession.value?.fileSystem.policy.maxMemoryReadBytes; },
+});
+const storageDialog = reactive({
+  visible: false, busy: false, blocked: false, loading: false, search: "", order: "recent", error: "",
+  spaces: [], selected: [], expanded: new Set(),
+});
+const storageSearch = ref(null);
+const currentStorageId = ref(null);
+const storageRows = computed(() => {
+  const query = storageDialog.search.toLowerCase();
+  // 选择器只提供根目录名，同名工作区用固定编号区分，删除确认也沿用该标识。
+  const names = new Map();
+  for (const { workspaceName, workspaceId } of storageDialog.spaces) {
+    if (!names.has(workspaceName)) names.set(workspaceName, workspaceId);
+    else if (names.get(workspaceName) !== workspaceId) names.set(workspaceName, null);
+  }
+  return storageDialog.spaces.map(space => {
+    const root = names.get(space.workspaceName) === null ? `${space.workspaceName} [${space.workspaceId}]` : space.workspaceName;
+    const parts = space.path ? [root, ...space.path.split("/")] : [root];
+    const label = parts.join("/");
+    const name = parts.pop();
+    const date = space.lastAccessAt ? formatHistoryTime(space.lastAccessAt) : "—";
+    return { ...space, name, label, parent: parts.join(" / ") || "/", date };
+  }).filter(row => row.label.toLowerCase().includes(query)).sort((a, b) => {
+    if (storageDialog.order === "largest") return b.bytes - a.bytes;
+    return storageDialog.order === "oldest" ? a.lastAccessAt - b.lastAccessAt : b.lastAccessAt - a.lastAccessAt;
+  });
+});
+const selectedSpaces = computed(() => storageRows.value.filter(row => storageDialog.selected.includes(row.id)));
+const storageTotal = computed(() => {
+  const rows = selectedSpaces.value.length ? selectedSpaces.value : storageRows.value;
+  return tr(selectedSpaces.value.length ? "preview.selected" : "preview.total", {
+    count: rows.length, size: FileUtils.formatFileSize(rows.reduce((sum, row) => sum + row.bytes, 0)),
+  });
 });
 const previewCapture = ref(previewSession.getState().capture);
 const previewViewportHost = ref(null);
@@ -1563,7 +1656,6 @@ const sftpDialog = reactive({ visible: false, mode: "upload", connectionId: "", 
 const sftpTasks = reactive([]);
 const sftpTasksCollapsed = ref(true);
 const aiCredentialStore = markRaw(new AiCredentialStore());
-const editorDatabase = markRaw(new EditorDatabase());
 let disableEditorPwa = null;
 let aiSessionSerial = 0;
 const aiSessions = reactive([]);
@@ -1954,6 +2046,52 @@ function openPreview(file = activeTextFile.value) {
   void updatePreviewContent({ force: true });
 }
 
+async function openStorageDialog() {
+  storageDialog.visible = true;
+  if (storageDialog.loading || storageDialog.busy) return;
+  Object.assign(storageDialog, { search: "", error: "", selected: [], expanded: new Set() });
+  void nextTick(() => storageSearch.value?.focus());
+  await loadPreviewSpaces();
+}
+
+async function loadPreviewSpaces() {
+  storageDialog.loading = true;
+  storageDialog.spaces = [];
+  try {
+    storageDialog.spaces = await previewStorage.list();
+  } catch (error) {
+    storageDialog.error = tr("preview.storageError", { message: error.message });
+  } finally {
+    storageDialog.loading = false;
+  }
+}
+
+function toggleStorageDetails(id) {
+  const expanded = storageDialog.expanded;
+  if (!expanded.delete(id)) expanded.add(id);
+}
+
+async function clearPreviewStorage(rows) {
+  if (!rows.length || storageDialog.busy) return;
+  const paths = rows.map(row => row.label).join("\n");
+  const warning = rows.some(row => row.id === currentStorageId.value) ? tr("preview.reloadWarning") : "";
+  if (!await showConfirm(tr("preview.clearConfirm", { paths, warning }), {
+    title: tr("preview.clear"), tone: "danger", confirmLabel: tr("preview.clear"),
+  })) return;
+  storageDialog.busy = true;
+  storageDialog.error = "";
+  try {
+    await previewStorage.clear(rows.map(row => row.id), () => { storageDialog.blocked = true; });
+    storageDialog.selected = [];
+  } catch (error) {
+    storageDialog.error = tr("preview.storageError", { message: error.message });
+  } finally {
+    storageDialog.blocked = false;
+    await loadPreviewSpaces();
+    storageDialog.busy = false;
+  }
+}
+
 function closePreview(path = previewOwnerPath.value) {
   if (previewOwnerPath.value !== path) return;
   previewRenderSerial += 1;
@@ -2002,6 +2140,7 @@ const previewWindow = createPreviewWindow(previewSession, {
 });
 
 previewSession.subscribe((state) => {
+  currentStorageId.value = previewSession.getStorageConfig()?.id;
   previewCapture.value = state.capture;
   previewViewport.value = state.viewport;
   previewDisplay.value = state.display;
@@ -4302,14 +4441,19 @@ async function openRecentWorkspace(entry) {
 }
 
 async function openLocalWorkspace(handle, recentId) {
-  const opened = await activateWorkspace(handle, handle.name, "local", recentId !== undefined);
+  const opened = await activateWorkspace(handle, handle.name, "local", recentId);
   if (!opened) return;
-  setStatus(tr("status.openedFolder", { name: handle.name }), tr("status.permissionGranted"));
+  const id = await localWorkspaceId;
+  setStatus(tr("status.openedFolder", { name: handle.name }), tr(id.startsWith("local:") ? "status.permissionGranted" : "error.workspaceHistory"));
+}
+
+async function rememberLocalWorkspace(handle, recentId) {
   try {
-    await editorDatabase.rememberWorkspace(handle, recentId);
+    return "local:" + await editorDatabase.rememberWorkspace(handle, recentId);
   } catch (error) {
-    setStatus(tr("status.openedFolder", { name: handle.name }), tr("error.workspaceHistory"));
     console.warn("Failed to remember workspace", error);
+    // 无法持久保存目录身份时，也不能让两个同名目录共用存档。
+    return crypto.randomUUID();
   }
 }
 
@@ -4373,7 +4517,7 @@ async function clearBrowserFolder() {
   }
 }
 
-async function activateWorkspace(handle, name, kind, fromHistory = false) {
+async function activateWorkspace(handle, name, kind, recentId) {
   const nextFileSystem = markRaw(createFileSystem({
     type: kind,
     config: { handle },
@@ -4382,9 +4526,12 @@ async function activateWorkspace(handle, name, kind, fromHistory = false) {
   const nextSession = markRaw(new FileSession({ fileSystem: nextFileSystem }));
   await nextSession.checkAccess("", { writable: true, request: true });
   // 历史句柄可能指向已移动或删除的目录，先验证再替换当前工作区。
-  if (fromHistory) await handle.values().next();
+  if (recentId !== undefined) await handle.values().next();
   if (kind === "local" && rootHandle.value) {
-    if (rootKind.value === kind && await handle.isSameEntry?.(rootHandle.value)) return true;
+    if (rootKind.value === kind && await handle.isSameEntry?.(rootHandle.value)) {
+      localWorkspaceId = rememberLocalWorkspace(handle, recentId);
+      return true;
+    }
     if (hasUnsavedFiles() && !await showConfirm(tr("confirm.switchWorkspace"))) return false;
   }
   cancelRunningSftpTasks();
@@ -4393,6 +4540,7 @@ async function activateWorkspace(handle, name, kind, fromHistory = false) {
   rootHandle.value = handle;
   rootName.value = name;
   rootKind.value = kind;
+  localWorkspaceId = kind === "local" ? rememberLocalWorkspace(handle, recentId) : null;
   fileSession.value = nextSession;
   return refreshTree({ collapseAll: true });
 }
@@ -4465,7 +4613,7 @@ function collectFileNodes(nodes, maxItems = Number.POSITIVE_INFINITY) {
 }
 
 function handleGlobalCommandPaletteShortcut(event) {
-  if (dialogState.visible) return;
+  if (dialogState.visible || storageDialog.visible) return;
   if (event.isComposing) return;
   if (isShortcutEvent(settings.shortcuts.save, event)) {
     event.preventDefault();
@@ -8530,7 +8678,8 @@ function beforeUnload(event) {
   return message;
 }
 
-function handlePageHide() {
+function handlePageHide(event) {
+  if (!event?.persisted) previewStorage.reset();
   localExecutor.dispose();
   flushAiSessionChanges();
   cancelRunningSftpTasks();
@@ -11307,6 +11456,38 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .editor-dialog-input-row textarea { width: 100%; resize: vertical; min-height: 70px; border: 1px solid var(--border); border-radius: 5px; background: var(--input); color: var(--text); padding: 8px 9px; }
 .code-editor-view .editor-dialog-input-row textarea:focus { border-color: var(--accent-strong); outline: none; box-shadow: 0 0 0 1px var(--accent-strong); }
 .code-editor-view .editor-dialog-actions button:disabled { cursor: not-allowed; opacity: 0.55; }
+.code-editor-view .preview-storage-dialog { width: min(740px, 100%); grid-template-rows: auto auto auto minmax(80px, 1fr) auto; font-size: 13px; }
+.code-editor-view .preview-storage-dialog .editor-dialog-header button { margin-left: auto; }
+.code-editor-view .preview-storage-dialog .editor-dialog-message { color: var(--muted); }
+.code-editor-view .preview-storage-filter { grid-template-columns: minmax(0, 1fr) auto; }
+.code-editor-view .preview-storage-list { max-height: 48vh; overflow: auto; margin: 0 -18px; }
+.code-editor-view .preview-storage-head,
+.code-editor-view .preview-storage-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 128px 92px 28px; align-items: center; gap: 9px; padding: 9px 18px; border-top: 1px solid var(--border); }
+.code-editor-view .preview-storage-head { position: sticky; top: 0; background: var(--panel-soft); color: var(--muted); font-size: 12px; }
+.code-editor-view .preview-storage-list input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent-strong); }
+.code-editor-view .preview-storage-list p { text-align: center; color: var(--muted); }
+.code-editor-view .preview-storage-row:hover { background: var(--panel-soft); }
+.code-editor-view .storage-folder { display: grid; grid-template-columns: auto minmax(0, max-content) auto; justify-content: start; align-items: center; gap: 4px 7px; border: 0; padding: 0; background: transparent; text-align: left; }
+.code-editor-view .storage-folder > .codicon { grid-row: span 2; font-size: 13px; }
+.code-editor-view .storage-folder strong,
+.code-editor-view .storage-folder span:last-child { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.code-editor-view .storage-folder small { color: var(--accent-strong); padding: 1px 5px; border-radius: 3px; background: var(--button-hover); }
+.code-editor-view .storage-folder span:last-child { grid-column: 2 / -1; color: var(--muted); font-size: 12px; }
+.code-editor-view .storage-date { color: var(--muted); font-size: 12px; }
+.code-editor-view .storage-size { text-align: right; font-variant-numeric: tabular-nums; }
+.code-editor-view .storage-details { display: flex; flex-wrap: wrap; gap: 6px 16px; grid-column: 2 / -1; padding-left: 20px; color: var(--muted); font-size: 12px; }
+.code-editor-view .preview-storage-dialog .editor-dialog-actions { align-items: center; flex-direction: row; flex-wrap: wrap; }
+.code-editor-view .preview-storage-dialog .editor-dialog-actions span { margin-right: auto; color: var(--muted); }
+.code-editor-view .preview-storage-dialog .editor-dialog-actions button { width: auto; }
+@media (max-width: 640px) {
+  .code-editor-view .preview-storage-head,
+  .code-editor-view .preview-storage-row { grid-template-columns: 16px minmax(0, 1fr) auto 26px; gap: 4px 6px; padding: 8px 12px; }
+  .code-editor-view .preview-storage-head .storage-date { display: none; }
+  .code-editor-view .preview-storage-row .storage-date { grid-column: 3; grid-row: 2; text-align: right; font-size: 10px; }
+  .code-editor-view .preview-storage-row .storage-size { grid-column: 3; grid-row: 1; }
+  .code-editor-view .preview-storage-row > :is(input, button) { grid-row: span 2; }
+  .code-editor-view .preview-storage-dialog .editor-dialog-actions span { flex-basis: 100%; }
+}
 .code-editor-view .ssh-dialog { width: min(620px, 100%); max-height: min(760px, calc(100vh - 36px)); overflow: auto; }
 .code-editor-view .ssh-dialog-grid { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 10px; }
 .code-editor-view .editor-dialog-actions { position: sticky; bottom: -18px; display: flex; justify-content: flex-end; gap: 8px; margin: 0 -18px -18px; padding: 12px 18px 18px; border-top: 1px solid var(--border); background: var(--panel); }

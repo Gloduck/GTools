@@ -2,6 +2,7 @@ import {createPreviewResources, loadPreviewResource, normalizePreviewPath, PREVI
 import {previewBridge, previewFetch, previewResourceBridge, previewRuntime, previewWorkerBootstrap} from './bridge.js';
 import {createPreviewCapture} from './capture.js';
 import {createPreviewViewport} from './viewport.js';
+import {mountPreviewStorage, storageScript} from './storage-bridge.js';
 export {collectPreviewReferences, normalizePreviewPath, resolvePreviewUrl, PREVIEW_FRAME_SANDBOX} from './resources.js';
 export {createPreviewWindow} from './window.js';
 export {createPreviewViewport, PREVIEW_VIEWPORT_MAX_SIZE} from './viewport.js';
@@ -17,7 +18,22 @@ export function createPreviewSession(input) {
     let requestId = 0;
     let pageState = null;
     let viewport = null, viewportContainer = null, viewportSettings = null, viewportRevision = 0;
-    const token = crypto.randomUUID();
+    let token, storageConfig, releaseStorage;
+    if (source.storage) {
+        source.storage.beforeClear = id => {
+            if (storageConfig?.id !== id) return;
+            releaseStorage?.();
+            const current = resources;
+            return () => !disposed && resources === current && path ? rebuild() : undefined;
+        };
+        window.addEventListener('storage', onStorageChange);
+    }
+    // 跨标签页清除时，旧端口先撤销，等实际删完或恢复后再重新挂载。
+    function onStorageChange(event) {
+        if (storageConfig && event.key === storageConfig.prefix && event.oldValue === 'off') {
+            void rebuild().catch(() => {});
+        }
+    }
     const listeners = new Set(), pending = new Map();
     let errors = [];
     const capture = createPreviewCapture(() => frame, publish);
@@ -65,6 +81,8 @@ export function createPreviewSession(input) {
         });
     }
     function invalidate() {
+        releaseStorage?.();
+        releaseStorage = null;
         revision++;
         ready = false;
         pageState = null;
@@ -126,6 +144,8 @@ export function createPreviewSession(input) {
         invalidate();
         const current = revision;
         documentRevision = current;
+        token = crypto.randomUUID();
+        storageConfig = null;
         errors = [];
         error = null;
         content = '';
@@ -139,10 +159,18 @@ export function createPreviewSession(input) {
             const args = `${encode(token)},${current}`;
             const bridge = `(${previewResourceBridge.toString()})(${args},${encode(path)},${runtime},${previewFetch.toString()});(${previewBridge.toString()})(${args},${encode(suffix)});`;
             const next = await renderPreview(currentResources.read, path, bridge);
+            if (resources !== currentResources || disposed) return getState();
+            const config = await source.storage?.prepare(path, token).catch(failure => {
+                console.warn('Preview storage unavailable', failure);
+                return null;
+            });
             // 内嵌面板关闭时独立窗口可能仍在，只有替换或释放资源才作废本次渲染。
             if (resources !== currentResources || disposed) return getState();
             content = next;
-            if (frame) frame.srcdoc = content;
+            storageConfig = config && {...config, bootstrap: storageScript(token)};
+            if (frame) releaseStorage = mountPreviewStorage(frame, content, storageConfig && {
+                ...storageConfig, onCleared: () => void rebuild().catch(() => {}),
+            });
             publish();
         } catch (failure) {
             if (resources !== currentResources || disposed) return getState();
@@ -222,6 +250,7 @@ export function createPreviewSession(input) {
         });
     }
     const session = {
+        getStorageConfig: () => storageConfig,
         attachFrame(next, {container} = {}) {
             assertLive();
             if (frame) { capture.stop(); invalidate(); frame.srcdoc = ''; }
@@ -320,6 +349,8 @@ export function createPreviewSession(input) {
         reset() {
             assertLive();
             invalidate();
+            storageConfig = null;
+            source.storage?.reset();
             resources?.dispose();
             resources = null;
             path = suffix = content = '';
@@ -342,6 +373,7 @@ export function createPreviewSession(input) {
             frame = null;
             files?.clear();
             window.removeEventListener('message', receive);
+            window.removeEventListener('storage', onStorageChange);
             publish();
             listeners.clear();
         },

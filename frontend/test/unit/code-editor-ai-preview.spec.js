@@ -1,4 +1,7 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 test.use({
     channel: 'chromium',
@@ -13,6 +16,8 @@ async function setup(page, {backend = false, memoryLimits = {}} = {}) {
     const requests = [];
     let pending = [], sequence = 0;
     await page.addInitScript(({backend, memoryLimits}) => {
+        // 离线标记不应阻止浏览器尝试连接沙箱。
+        Object.defineProperty(navigator, 'onLine', {value: false});
         if (window !== window.top) return;
         localStorage.setItem('ui-locale', 'en-US');
         localStorage.setItem('browser-code-editor-settings', JSON.stringify({
@@ -89,10 +94,11 @@ async function setup(page, {backend = false, memoryLimits = {}} = {}) {
 
 test('预览工具无需共享即可检查和执行，未授权截图明确失败且不写文件', async ({page}) => {
     const ai = await setup(page);
+    const waitForScripts = 'if (document.readyState === "loading") await new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, {once: true})); ';
     const {results, images} = await ai.run([
         ['preview_get_state'],
         ['preview_open', {path: 'index.html'}],
-        ['preview_evaluate', {code: 'await new Promise(r=>setTimeout(r,10)); document.querySelector("h1").textContent=args.title; console.warn("检查警告"); return document.querySelector("h1").textContent;', args: {title: 'Temporary'}}],
+        ['preview_evaluate', {code: waitForScripts + 'document.querySelector("h1").textContent=args.title; console.warn("检查警告"); console.error("检查错误日志"); return document.querySelector("h1").textContent;', args: {title: 'Temporary'}}],
         ['preview_inspect', {selector: 'h1', include_styles: true}],
         ['preview_get_errors'],
         ['preview_screenshot', {path: 'denied.png'}],
@@ -103,7 +109,7 @@ test('预览工具无需共享即可检查和执行，未授权截图明确失�
     expect(results[1]).toMatchObject({ok: true, path: 'index.html', ready: true, attached: true});
     expect(results[2]).toMatchObject({ok: true, value: 'Temporary'});
     expect(results[3].value.elements[0]).toMatchObject({tag: 'h1', text: 'Temporary'});
-    expect(results[4].errors.some((entry) => entry.kind === 'console.warn')).toBe(true);
+    expect(results[4].errors).toEqual([]);
     expect(results[5]).toMatchObject({ok: false});
     expect(results[5].summary).toContain('enable sharing');
     expect(results[6].tools.map((tool) => tool.available)).toEqual([true, false]);
@@ -113,13 +119,25 @@ test('预览工具无需共享即可检查和执行，未授权截图明确失�
     expect(await readFile(page, 'index.html')).toContain('Original');
     await expect(page.getByRole('dialog')).toHaveCount(0);
     const definitions = ai.requests[0].tools.filter((tool) => tool.name.startsWith('preview_'));
-    expect(definitions.map((tool) => tool.name).sort()).toEqual(['preview_evaluate', 'preview_get_errors', 'preview_get_state', 'preview_inspect', 'preview_open', 'preview_refresh', 'preview_screenshot', 'preview_set_viewport']);
+    expect(definitions.map((tool) => tool.name).sort()).toEqual(['preview_evaluate', 'preview_get_errors', 'preview_get_logs', 'preview_get_requests', 'preview_get_state', 'preview_inspect', 'preview_open', 'preview_refresh', 'preview_screenshot', 'preview_set_viewport']);
     expect(definitions.find((tool) => tool.name === 'preview_screenshot').parameters.properties).toHaveProperty('path');
+
+    const diagnostics = await ai.run([
+        ['preview_evaluate', {code: 'console.info("loaded"); await fetch("missing.json?token=private");'}],
+        ['preview_get_logs', {limit: 3}],
+        ['preview_get_requests', {since: 0}],
+    ]);
+    expect(diagnostics.results[1].logs).toMatchObject([
+        {kind: 'console.warn', value: ['检查警告']},
+        {kind: 'console.error', value: ['检查错误日志']},
+        {kind: 'console.info', value: ['loaded']},
+    ]);
+    expect(diagnostics.results[2].requests).toContainEqual(expect.objectContaining({url: 'missing.json?token=private', workspacePath: 'missing.json', status: 404}));
 
     const refreshed = await ai.run([
         ['write_file', {path: 'main.js', content: 'document.querySelector("h1").dataset.version="unsaved";'}],
         ['preview_refresh'],
-        ['preview_evaluate', {code: 'return {title:document.querySelector("h1").textContent, version:document.querySelector("h1").dataset.version};'}],
+        ['preview_evaluate', {code: waitForScripts + 'return {title:document.querySelector("h1").textContent, version:document.querySelector("h1").dataset.version};'}],
     ]);
     expect(refreshed.results.every((result) => result.ok)).toBe(true);
     expect(refreshed.results[2].value).toEqual({title: 'Original', version: 'unsaved'});
@@ -231,7 +249,7 @@ slowResourceTest('AI 工具与截图不等慢资源，只有状态工具返回�
         const checked = await ai.run([
             ['preview_evaluate', {code: 'console.warn("模型仍在加载"); return document.readyState;'}],
             ['preview_inspect', {selector: 'h1'}],
-            ['preview_get_errors', {limit: 15, since: 0}],
+            ['preview_get_logs', {limit: 15, since: 0}],
             ['preview_set_viewport', {width: 960, height: 600}],
             ['preview_screenshot', {path: ''}],
             ['preview_get_state'],
@@ -243,7 +261,7 @@ slowResourceTest('AI 工具与截图不等慢资源，只有状态工具返回�
         }
         expect(checked.results[0].value).toBe('loading');
         expect(checked.results[1].value.elements[0].text).toBe('加载中');
-        expect(checked.results[2].errors.some((entry) => entry.kind === 'console.warn')).toBe(true);
+        expect(checked.results[2].logs.some((entry) => entry.kind === 'console.warn')).toBe(true);
         expect(checked.images).toHaveLength(1);
         expect(checked.results.at(-1).page_state).toMatchObject({ready_state: 'loading', load_event_fired: false});
         const revision = checked.results.at(-1).revision;
@@ -395,19 +413,19 @@ test('执行期间关闭预览会返回失败，不把旧文档结果作为成�
     expect(results[0].summary).toMatch(/changed|ready/i);
 });
 
-test('预览容器隐藏时 AI 仍可刷新读取错误和检查 DOM，恢复显示后无需重开', async ({page}) => {
+test('预览容器隐藏时 AI 仍可刷新、读取日志和检查 DOM，恢复显示后无需重开', async ({page}) => {
     const ai = await setup(page);
     await ai.run([['preview_open', {path: 'index.html'}]]);
     await page.locator('.preview-viewport-host').evaluate((host) => { host.style.display = 'none'; });
     const result = await ai.run([
         ['preview_refresh'],
         ['preview_evaluate', {code: 'console.warn("预览隐藏日志"); document.body.dataset.retained="yes";'}],
-        ['preview_get_errors', {limit: 15, since: 0}],
+        ['preview_get_logs', {limit: 15, since: 0}],
         ['preview_inspect', {selector: 'body', limit: 5, include_styles: false, timeout_ms: 5000}],
         ['preview_get_state'],
     ]);
     expect(result.results.every((item) => item.ok)).toBe(true);
-    expect(result.results[2].errors.some((entry) => entry.kind === 'console.warn')).toBe(true);
+    expect(result.results[2].logs.some((entry) => entry.kind === 'console.warn')).toBe(true);
     expect(result.results[3].value).toHaveProperty('elements');
     expect(result.results[4]).toMatchObject({ready: true, viewportReady: false, visible: false, error: null});
     await expect(page.getByRole('dialog')).toHaveCount(0);

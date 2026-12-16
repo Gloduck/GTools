@@ -1,9 +1,10 @@
-import {createPreviewResources, loadPreviewResource, normalizePreviewPath, PREVIEW_FRAME_SANDBOX, renderPreview, resolvePreviewUrl} from './resources.js';
-import {previewBridge, previewFetch, previewResourceBridge, previewRuntime, previewWorkerBootstrap} from './bridge.js';
+import {createPreviewResources, mountPreview, previewType, sandboxDocument, normalizePreviewPath, PREVIEW_FRAME_SANDBOX, workspacePath} from './resources.js';
+import {previewBridge} from './bridge.js';
 import {createPreviewCapture} from './capture.js';
 import {createPreviewViewport} from './viewport.js';
-import {mountPreviewStorage, storageScript} from './storage-bridge.js';
-export {collectPreviewReferences, normalizePreviewPath, resolvePreviewUrl, PREVIEW_FRAME_SANDBOX} from './resources.js';
+import {connectSandbox, resourceStatus} from './sandbox.js';
+import {disposeSandbox} from './storage.js';
+export {normalizePreviewPath, PREVIEW_FRAME_SANDBOX} from './resources.js';
 export {createPreviewWindow} from './window.js';
 export {createPreviewViewport, PREVIEW_VIEWPORT_MAX_SIZE} from './viewport.js';
 
@@ -18,24 +19,61 @@ export function createPreviewSession(input) {
     let requestId = 0;
     let pageState = null;
     let viewport = null, viewportContainer = null, viewportSettings = null, viewportRevision = 0;
-    let token, storageConfig, releaseStorage;
-    if (source.storage) {
-        source.storage.beforeClear = id => {
-            if (storageConfig?.id !== id) return;
-            releaseStorage?.();
-            const current = resources;
-            return () => !disposed && resources === current && path ? rebuild() : undefined;
-        };
-        window.addEventListener('storage', onStorageChange);
+    let token, sandbox, connecting, closing;
+    function disconnect() {
+        connecting?.abort();
+        connecting = null;
+        if (!sandbox) return closing;
+        const previous = sandbox;
+        sandbox = null;
+        closing = disposeSandbox(previous);
+        return closing;
     }
-    // 跨标签页清除时，旧端口先撤销，等实际删完或恢复后再重新挂载。
-    function onStorageChange(event) {
-        if (storageConfig && event.key === storageConfig.prefix && event.oldValue === 'off') {
-            void rebuild().catch(() => {});
-        }
+    function mount(value = '') {
+        if (frame) mountPreview(frame, value);
     }
     const listeners = new Set(), pending = new Map();
-    let errors = [];
+    // 三类记录独立滚动，频繁的普通日志不会挤掉错误。每次渲染使用新的缓冲区。
+    const errors = [], logs = [], requests = [];
+    function append(buffer, entry) {
+        if (buffer.length >= 200) buffer.shift();
+        buffer.push(entry);
+    }
+    function recent(buffer, {limit = 100, since = 0} = {}) {
+        return structuredClone(buffer.filter(entry => entry.timestamp >= since).slice(-Math.max(1, Math.min(200, limit))));
+    }
+    function recordRequest({url, workspacePath, method = 'GET', status, size = null, durationMs, error, kind}) {
+        append(requests, {url, workspacePath, method, status, size, kind, timestamp: Date.now(),
+            durationMs: Math.round(durationMs * 10) / 10, error: error || (status >= 400 ? 'HTTP ' + status : null)});
+    }
+    // 入口和沙箱按需读取的资源共用同一份请求记录。
+    function traceReads(current) {
+        const version = revision;
+        const seen = new Set();
+        return async (filePath, url = filePath) => {
+            const key = filePath + '\0' + url;
+            if (seen.has(key)) return current.read(filePath);
+            seen.add(key);
+            const start = performance.now();
+            let file, failure;
+            try {
+                file = await current.read(filePath);
+                return file;
+            } catch (error) {
+                failure = error;
+                throw error;
+            } finally {
+                if (version === revision && resources === current && !disposed) {
+                    const status = file ? 200 : failure ? resourceStatus(failure) : 404;
+                    // 大文本只为统计大小就编码一次会额外占用内存，此时省略字节数。
+                    if (file && file.byteSize === undefined) file.byteSize = file.content instanceof Blob
+                        ? file.content.size : file.content.length <= 65536 ? new TextEncoder().encode(file.content).byteLength : null;
+                    recordRequest({url, workspacePath: filePath, kind: 'workspace', status, size: file?.byteSize,
+                        durationMs: performance.now() - start, error: failure?.message});
+                }
+            }
+        };
+    }
     const capture = createPreviewCapture(() => frame, publish);
     function viewportState() {
         if (viewport) return viewport.getState();
@@ -48,7 +86,8 @@ export function createPreviewSession(input) {
         };
     }
     function getState() {
-        return {path, suffix, revision, content, ready, pageState: pageState ? {...pageState} : null, error, disposed, attached: Boolean(frame), capture: capture.getState(), ...viewportState(), viewportRevision};
+        return {path, suffix, revision, documentRevision, content,
+            provider: sandbox?.provider ?? null, sandboxOrigin: sandbox ? new URL(sandbox.root).origin : null, ready, pageState: pageState ? {...pageState} : null, error, disposed, attached: Boolean(frame), capture: capture.getState(), ...viewportState(), viewportRevision};
     }
     function publish() { for (const listener of listeners) listener(getState()); }
     function assertLive() { if (disposed) throw new Error('Preview session is disposed'); }
@@ -81,9 +120,8 @@ export function createPreviewSession(input) {
         });
     }
     function invalidate() {
-        releaseStorage?.();
-        releaseStorage = null;
         revision++;
+        logs.length = errors.length = requests.length = 0;
         ready = false;
         pageState = null;
         for (const operation of pending.values()) operation.reject(new Error('Preview document changed'));
@@ -109,6 +147,11 @@ export function createPreviewSession(input) {
     function rebuild(reusable) {
         assertLive();
         if (!reusable) checks = Promise.resolve();
+        // 同一工作区内跳转和刷新复用原来源，关闭、切换工作区或更换服务才释放连接。
+        if (connecting || (sandbox && sandbox.mode !== (source.sandbox?.provider || 'auto'))) {
+            mount();
+            disconnect();
+        }
         resources?.dispose();
         resources = createPreviewResources(source, reusable);
         rendering = render(resources);
@@ -139,43 +182,63 @@ export function createPreviewSession(input) {
         return next;
     }
 
+    async function prepareSandbox(currentResources) {
+        const mode = source.sandbox?.provider || 'auto';
+        if (sandbox) return;
+        // 快速重开同一来源时，先等旧会话清理完，避免删掉新页面刚写入的数据。
+        if (closing) await closing;
+        if (resources !== currentResources || disposed) return;
+        const controller = new AbortController();
+        connecting = controller;
+        const current = {mode};
+        try {
+            const remote = await connectSandbox({
+                ...source.sandbox,
+                signal: controller.signal,
+                readFile: file => current.read?.(file),
+            });
+            if (controller.signal.aborted || resources !== currentResources) return remote.destroy();
+            sandbox = Object.assign(current, remote);
+        } catch (failure) {
+            if (controller.signal.aborted) return;
+            throw failure;
+        } finally {
+            if (connecting === controller) connecting = null;
+        }
+    }
+
     async function render(currentResources) {
         if (!viewport) bindViewport();
         invalidate();
         const current = revision;
         documentRevision = current;
         token = crypto.randomUUID();
-        storageConfig = null;
-        errors = [];
         error = null;
         content = '';
         publish();
         if (!path) return getState();
         try {
-            // 参数可能来自文件名，不能让其闭合内联脚本。
-            const encode = value => JSON.stringify(value).replaceAll('<', '\\u003c');
-            const worker = encode(`(${previewWorkerBootstrap.toString()})(url => import(url), ${previewFetch.toString()});`);
-            const runtime = `hooks => (${previewRuntime.toString()})(hooks,${worker},(url, options) => options === undefined ? import(url) : import(url, options))`;
-            const args = `${encode(token)},${current}`;
-            const bridge = `(${previewResourceBridge.toString()})(${args},${encode(path)},${runtime},${previewFetch.toString()});(${previewBridge.toString()})(${args},${encode(suffix)});`;
-            const next = await renderPreview(currentResources.read, path, bridge);
+            const read = traceReads(currentResources);
+            const entry = await read(path, path + suffix);
             if (resources !== currentResources || disposed) return getState();
-            const config = await source.storage?.prepare(path, token).catch(failure => {
-                console.warn('Preview storage unavailable', failure);
-                return null;
-            });
-            // 内嵌面板关闭时独立窗口可能仍在，只有替换或释放资源才作废本次渲染。
+            if (!previewType(entry) || typeof entry.content !== 'string') throw new Error('File is not previewable: ' + path);
+            await prepareSandbox(currentResources);
             if (resources !== currentResources || disposed) return getState();
-            content = next;
-            storageConfig = config && {...config, bootstrap: storageScript(token)};
-            if (frame) releaseStorage = mountPreviewStorage(frame, content, storageConfig && {
-                ...storageConfig, onCleared: () => void rebuild().catch(() => {}),
-            });
+            const {root} = sandbox;
+            const args = JSON.stringify([token, current, root]).replaceAll('<', '\\u003c');
+            const documentFile = sandboxDocument(entry, `(${previewBridge.toString()})(...${args});`);
+            sandbox.read = file => {
+                if (resources !== currentResources) return null;
+                return file === entry.path ? documentFile : read(file);
+            };
+            content = root + path.split('/').map(encodeURIComponent).join('/') + suffix;
+            mount(content);
             publish();
         } catch (failure) {
             if (resources !== currentResources || disposed) return getState();
+            disconnect();
             content = '';
-            if (frame) frame.srcdoc = '';
+            mount();
             error = failure.message;
             publish();
             throw failure;
@@ -190,34 +253,14 @@ export function createPreviewSession(input) {
         }
         return getState();
     }
-    // 独立窗口和内嵌 iframe 共享读取权限与预算。旧文档的异步响应不能跨越工作区。
+    // 只接受当前预览文档发来的导航请求。
     function acceptsDocument(message) {
         return Boolean(resources && message.token === token && message.revision === documentRevision);
     }
-    async function readResource(message) {
-        const current = resources;
-        if (!acceptsDocument(message) || typeof message.url !== 'string') return {blob: null};
-        const resolved = resolvePreviewUrl(message.url, path);
-        if (!resolved) return {blob: null};
-        try {
-            const result = await loadPreviewResource(current.read, resolved, message.kind);
-            return current === resources ? result : {blob: null};
-        } catch (error) {
-            if (error.status === 413 || error.code === 'FILE_TOO_LARGE') return {blob: null, status: 413, error: 'Preview resource limit exceeded'};
-            if (error.status === 404 || error.code === 'FILE_NOT_FOUND') return {blob: null, status: 404};
-            return {blob: null, status: 500, error: 'Preview resource unavailable'};
-        }
-    }
-
     function receive(event) {
         const message = event.data;
         if (!frame || event.source !== frame.contentWindow || message?.token !== token || message.revision !== revision) return;
-        if (message.channel !== 'preview-session') return;
-        if (message.type === 'resource') {
-            const port = event.ports[0];
-            if (port) void readResource(message).then(result => { port.postMessage(result); port.close(); });
-            return;
-        }
+        if (message.channel !== 'preview-session' || !sandbox || event.origin !== new URL(sandbox.root).origin) return;
         if (message.pageState) pageState = {...message.pageState};
         if (message.type === 'navigate') {
             if (source.onNavigate) return source.onNavigate(message.path, message.suffix);
@@ -226,13 +269,34 @@ export function createPreviewSession(input) {
         }
         if (message.type === 'ready') { ready = true; publish(); }
         if (message.type === 'page-state') publish();
-        if (message.type === 'log' && errors.length < 200 && JSON.stringify(message.entry)?.length <= 30000) errors.push({...message.entry, path, revision});
         if (message.type === 'response' && JSON.stringify(message.result)?.length <= 30000) pending.get(message.id)?.resolve(message.result);
+        if (message.type === 'request-log' && message.entry) {
+            // 原始地址用于排查请求，实际读取的工作区路径单独返回。
+            const {url, base, method, status, size, durationMs, error, kind} = message.entry;
+            if (typeof url !== 'string' || typeof method !== 'string' || typeof kind !== 'string'
+                || !Number.isFinite(durationMs) || (status != null && !Number.isInteger(status))) return;
+            let resolved = null;
+            try { resolved = workspacePath(new URL(url, base || content).href, sandbox.root); }
+            catch { /* 无法解析的请求仍保留原始地址和错误。 */ }
+            recordRequest({url, workspacePath: resolved, method, status, durationMs, kind,
+                size: Number.isFinite(size) ? size : null, error: typeof error === 'string' ? error : null});
+        }
+        if (message.type === 'logs') {
+            for (const buffer of [logs, errors]) {
+                const entries = buffer === logs ? message.logs : message.errors;
+                if (!Array.isArray(entries)) continue;
+                for (const entry of entries.slice(-200)) {
+                    if (typeof entry?.kind === 'string' && JSON.stringify(entry).length <= 30000) {
+                        append(buffer, {...entry, path, revision});
+                    }
+                }
+            }
+        }
     }
     window.addEventListener('message', receive);
     function request(method, options = {}) {
         assertLive();
-        if (!frame || !ready) return Promise.reject(new Error('Preview frame is not ready'));
+        if (!frame || !ready || !sandbox) return Promise.reject(new Error('Preview frame is not ready'));
         const id = ++requestId;
         const targetPath = path, targetRevision = revision;
         return new Promise((resolve, reject) => {
@@ -245,15 +309,14 @@ export function createPreviewSession(input) {
                 },
                 reject: (value) => finish(reject, value),
             });
-            try { frame.contentWindow.postMessage({channel: 'preview-session', type: 'request', token, revision, id, method, options}, '*'); }
+            try { frame.contentWindow.postMessage({channel: 'preview-session', type: 'request', token, revision, id, method, options}, new URL(sandbox.root).origin); }
             catch (failure) { finish(reject, failure); }
         });
     }
     const session = {
-        getStorageConfig: () => storageConfig,
         attachFrame(next, {container} = {}) {
             assertLive();
-            if (frame) { capture.stop(); invalidate(); frame.srcdoc = ''; }
+            if (frame) { capture.stop(); invalidate(); mount(); }
             viewport?.dispose();
             viewport = null;
             frame = next;
@@ -268,7 +331,7 @@ export function createPreviewSession(input) {
                 invalidate();
                 viewport?.dispose();
                 viewport = viewportContainer = null;
-                frame.srcdoc = '';
+                mount();
                 frame = null;
                 publish();
             };
@@ -292,13 +355,13 @@ export function createPreviewSession(input) {
             if (!files) throw new Error('setFiles requires an array-backed preview');
             files = fileMap(next);
             if (path && !files.has(path)) {
+                disconnect();
                 resources?.dispose();
                 resources = null;
                 invalidate();
                 content = '';
                 error = `File not found: ${path}`;
-                errors = [];
-                if (frame) frame.srcdoc = '';
+                mount();
                 publish();
                 return Promise.resolve(getState());
             }
@@ -315,7 +378,7 @@ export function createPreviewSession(input) {
         checkChanges: () => checkChanges(),
         notifyChanges: paths => checkChanges(new Set(paths.map(normalizePreviewPath))),
         getDependencies: () => resources?.dependencies() || [],
-        readResource, acceptsDocument,
+        acceptsDocument,
         invalidateFile: path => resources?.invalidateFile(path),
         inspect: (options) => request('inspect', options),
         evaluate(options) {
@@ -323,7 +386,9 @@ export function createPreviewSession(input) {
             if (JSON.stringify(options.args ?? null).length > 50000) return Promise.reject(new Error('Preview arguments exceed 50000 characters'));
             return request('evaluate', options);
         },
-        getErrors({limit = 100, since = 0} = {}) { return structuredClone(errors.filter((entry) => entry.timestamp >= since).slice(-Math.max(1, Math.min(200, limit)))); },
+        getErrors: options => recent(errors, options),
+        getLogs: options => recent(logs, options),
+        getRequests: options => recent(requests, options),
         startCapture() { assertLive(); return capture.start(); },
         stopCapture: capture.stop,
         async screenshot(options) {
@@ -349,33 +414,32 @@ export function createPreviewSession(input) {
         reset() {
             assertLive();
             invalidate();
-            storageConfig = null;
-            source.storage?.reset();
+            const cleanup = disconnect();
             resources?.dispose();
             resources = null;
             path = suffix = content = '';
             error = null;
-            errors = [];
             capture.stop();
             // 重置时释放观察器；下次打开文档或设置尺寸时再绑定保留的宿主。
             viewport?.dispose();
             viewport = null;
             viewportSettings = null;
-            if (frame) frame.srcdoc = '';
+            mount();
             publish();
+            return cleanup;
         },
         dispose() {
-            if (disposed) return;
-            session.reset();
+            if (disposed) return closing;
+            const cleanup = session.reset();
             disposed = true;
             viewport?.dispose();
             viewport = viewportContainer = null;
             frame = null;
             files?.clear();
             window.removeEventListener('message', receive);
-            window.removeEventListener('storage', onStorageChange);
             publish();
             listeners.clear();
+            return cleanup;
         },
     };
     return session;

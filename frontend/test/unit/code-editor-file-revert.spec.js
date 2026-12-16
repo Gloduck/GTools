@@ -1,9 +1,11 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
 
 const createdPath = 'game/sakura-town/index.html';
 const siblingPath = 'game/sakura-town/notes.txt';
 
 test.beforeEach(async ({page}) => {
+    await mockSandbox(page);
     await page.addInitScript(() => {
         if (window.top !== window) return;
         localStorage.setItem('browser-code-editor-settings', JSON.stringify({

@@ -1,5 +1,7 @@
 import {expect, test} from '@playwright/test';
-import {createServer} from 'node:http';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 async function setup(page) {
     await page.goto('/test/runtime-harness.html');
@@ -18,7 +20,7 @@ async function setup(page) {
     });
 }
 
-test('standalone session mirrors latest state, navigates without an attached frame, and survives host disposal', async ({page}) => {
+test('独立窗口同步最新状态、独立导航，并在宿主销毁后卸载文档', async ({page}) => {
     await setup(page);
     // 会话更新后再打开旧窗口文档，验证订阅时能够补齐最新状态。
     await page.evaluate(async () => {
@@ -65,8 +67,8 @@ test('standalone session mirrors latest state, navigates without an attached fra
         previewWindow.dispose();
         session.dispose();
     });
+    await expect(frame.locator('body')).toBeEmpty();
     await page.close();
-    await expect(frame.locator('h1')).toHaveText('Initial');
 });
 
 test('standalone wrapper retains initial content without BroadcastChannel', async ({page, context}) => {
@@ -77,68 +79,39 @@ test('standalone wrapper retains initial content without BroadcastChannel', asyn
     const popup = await opened;
     await expect(popup.frameLocator('iframe').locator('h1')).toHaveText('Initial');
     expect(await popup.evaluate(() => window.opener)).toBeNull();
-    await page.evaluate(() => previewWindow.dispose());
-    await page.close();
-    await expect(popup.frameLocator('iframe').locator('h1')).toHaveText('Initial');
+    await popup.close();
+    await page.evaluate(() => { previewWindow.dispose(); session.dispose(); });
 });
 
-test('catch-up waits for the initial iframe load and applies only the newest queued revision', async ({page, context}) => {
-    await context.addInitScript(() => {
-        if (window !== window.top || !location.href.startsWith('blob:')) return;
-        window.previewUpdates = [];
-        const NativeChannel = window.BroadcastChannel;
-        window.BroadcastChannel = class extends NativeChannel {
-            constructor(name) {
-                super(name);
-                this.addEventListener('message', ({data}) => {
-                    if (data.type === 'preview:update') previewUpdates.push(data.path);
-                });
-            }
-        };
-    });
-    let releaseScript;
-    const scriptGate = new Promise((resolve) => { releaseScript = resolve; });
-    let requestedScript;
-    const scriptRequested = new Promise((resolve) => { requestedScript = resolve; });
-    // 通过受控响应暂停首次 srcdoc 加载，不依赖固定延时制造竞态。
-    const server = createServer(async (_request, response) => {
+test('首次文档的脚本仍在加载时，独立窗口直接导航到最新页面', async ({page, context, baseURL}) => {
+    let releaseScript, requestedScript;
+    const scriptGate = new Promise(resolve => { releaseScript = resolve; });
+    const scriptRequested = new Promise(resolve => { requestedScript = resolve; });
+    const scriptUrl = baseURL + '/test/initial-preview-load.js';
+    await context.route(scriptUrl, async route => {
         requestedScript();
         await scriptGate;
-        response.writeHead(200, {'Content-Type': 'text/javascript'});
-        response.end();
+        await route.fulfill({contentType: 'text/javascript', body: ''});
     });
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
         await setup(page);
-        await page.evaluate(async (scriptUrl) => {
+        await page.evaluate(async scriptUrl => {
             await session.setFiles([
-                {path: 'index.html', mimeType: 'text/html', content: `<script src="${scriptUrl}"></script><h1>Initial</h1>`},
-                {path: 'next.html', mimeType: 'text/html', content: '<h1>Next page</h1>'},
+                {path: 'index.html', mimeType: 'text/html', content: `<h1>Initial</h1><script src="${scriptUrl}"></script>`},
                 {path: 'latest.html', mimeType: 'text/html', content: '<h1>Latest page</h1>'},
             ]);
-            window.oldWrapper = URL.createObjectURL(await (await fetch(previewWindow.getUrl())).blob());
-            await session.open('next.html');
-            document.querySelector('a').href = oldWrapper;
-        }, `http://127.0.0.1:${server.address().port}/initial-preview-load.js`);
+        }, scriptUrl);
         const opened = page.waitForEvent('popup');
         await page.getByRole('link', {name: 'Open', exact: true}).click();
         const popup = await opened;
         await scriptRequested;
-        await expect.poll(() => popup.evaluate(() => window.previewUpdates)).toContain('next.html');
+        await expect.poll(() => page.evaluate(() => previewWindow.getClientCount())).toBe(1);
         await page.evaluate(() => session.open('latest.html'));
-        await expect.poll(() => popup.evaluate(() => window.previewUpdates)).toContain('latest.html');
-        await expect(popup).toHaveTitle('index.html');
-        expect(await popup.locator('iframe').getAttribute('srcdoc')).toContain('<h1>Initial</h1>');
-        releaseScript();
         await expect(popup.frameLocator('iframe').locator('h1')).toHaveText('Latest page');
         await expect(popup).toHaveTitle('latest.html');
-        await page.evaluate(() => {
-            URL.revokeObjectURL(oldWrapper);
-            previewWindow.dispose();
-            session.dispose();
-        });
+        await page.evaluate(() => { previewWindow.dispose(); session.dispose(); });
     } finally {
         releaseScript();
-        server.close();
+        await context.unrouteAll({behavior: 'wait'});
     }
 });

@@ -1,4 +1,7 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 const files = [
     {path: 'site/index.html', mimeType: 'text/html', content: '<link rel="stylesheet" href="css/main.css"><style>#inline{background-image:url(../images/tile.svg)}</style><h1>Hello</h1><div id="inline">Inline</div><div id="attr" style="background:url(../images/tile.svg)">Attribute</div><img src="../images/tile.svg"><a href="pages/next.html#target">Next</a><script src="js/app.js"></script>'},
@@ -16,7 +19,7 @@ async function setup(page, input = files, {onDemand = false, withStat = true, ma
         window.files = input;
         const image = input.find((file) => file.mimeType === 'image/svg+xml');
         if (image) image.content = new Blob([image.content], {type: image.mimeType});
-        document.body.innerHTML = '<button id="capture">Capture</button><iframe style="width:640px;height:400px"></iframe>';
+        document.body.innerHTML = '<button id="capture">Capture</button><iframe id="preview" style="width:640px;height:400px"></iframe>';
         window.reads = [];
         const source = {
             maxBytes,
@@ -31,7 +34,7 @@ async function setup(page, input = files, {onDemand = false, withStat = true, ma
             return file ? {version: file.version || 'v1'} : null;
         };
         window.session = createPreviewSession(onDemand ? source : input);
-        window.detach = session.attachFrame(document.querySelector('iframe'));
+        window.detach = session.attachFrame(document.querySelector('#preview'));
         window.captureError = '';
         document.querySelector('button').onclick = () => session.startCapture().catch((error) => { window.captureError = error.message; });
         await session.open(input[0].path);
@@ -40,20 +43,28 @@ async function setup(page, input = files, {onDemand = false, withStat = true, ma
 }
 
 async function ready(page) {
-    await expect.poll(() => page.evaluate(() => session.getState().ready)).toBe(true);
+    // 调试桥就绪时，页面的异步资源可能还没加载完。
+    await expect.poll(() => page.evaluate(() => session.getState().pageState?.loadEventFired)).toBe(true);
 }
 
-test('real opaque iframe renders scripts, binary images, imported CSS and relative inline CSS', async ({page}) => {
+test('跨域预览使用原生 URL 加载脚本、图片和嵌套样式，无法读取宿主页面', async ({page}) => {
     await setup(page);
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('#preview');
     await expect(frame.locator('h1')).toHaveAttribute('data-script', 'loaded');
     await expect(frame.locator('h1')).toHaveCSS('color', 'rgb(12, 34, 56)');
     await expect(frame.locator('body')).toHaveCSS('background-color', 'rgb(240, 241, 242)');
     await expect(frame.locator('#inline')).toHaveCSS('border-top-width', '3px');
     expect(await frame.locator('img').evaluate((image) => image.naturalWidth)).toBe(7);
-    for (const selector of ['h1', '#inline', '#attr']) expect(await frame.locator(selector).evaluate((node) => getComputedStyle(node).backgroundImage)).toContain('data:image/svg+xml');
-    expect(await page.locator('iframe').getAttribute('sandbox')).not.toContain('allow-same-origin');
-    expect(await page.evaluate(() => document.querySelector('iframe').contentDocument)).toBeNull();
+    const preview = page.locator('#preview');
+    const src = await preview.getAttribute('src');
+    expect(src).toMatch(/\/site\/index\.html$/);
+    expect(await preview.getAttribute('srcdoc')).toBeNull();
+    const tile = new URL('../images/tile.svg', src).href;
+    for (const selector of ['h1', '#inline', '#attr']) {
+        await expect(frame.locator(selector)).toHaveCSS('background-image', 'url("' + tile + '")');
+    }
+    expect(await preview.getAttribute('sandbox')).toContain('allow-same-origin');
+    expect(await page.evaluate(() => document.querySelector('#preview').contentDocument)).toBeNull();
     const isolation = await page.evaluate(() => session.evaluate({code: 'try { return parent.document.body.innerHTML } catch(e) { return e.name }'}));
     expect(isolation).toMatchObject({path: 'site/index.html', value: 'SecurityError'});
     await frame.getByRole('link', {name: 'Next', exact: true}).click();
@@ -76,7 +87,8 @@ test('inspect/evaluate await, mutate, bound values, report logs/errors, reject s
     const timeout = await page.evaluate(() => session.evaluate({code: 'await new Promise(()=>{})', timeoutMs: 100}).catch((error) => ({name: error.name})));
     expect(timeout.name).toBe('TimeoutError');
     await page.evaluate(() => session.evaluate({code: 'console.error("evaluation error"); setTimeout(()=>{throw new Error("runtime failure")}); Promise.reject(new Error("rejection failure")); const img=new Image(); img.src="data:image/png,broken"; document.body.append(img)'}));
-    await expect.poll(() => page.evaluate(() => session.getErrors().map((entry) => entry.kind))).toEqual(expect.arrayContaining(['console.warn', 'console.error', 'runtime', 'unhandledrejection', 'resource']));
+    await expect.poll(() => page.evaluate(() => session.getErrors().map(entry => entry.kind).sort())).toEqual(['resource', 'runtime', 'unhandledrejection']);
+    expect(await page.evaluate(() => session.getLogs().map(entry => entry.kind))).toEqual(['console.warn', 'console.error']);
     expect(await page.evaluate(() => session.getErrors({limit: 2}).length)).toBe(2);
     const stale = await page.evaluate(async () => {
         const pending = session.evaluate({code: 'await new Promise(r=>setTimeout(r,500)); return 1'}).catch((error) => error.message);
@@ -85,9 +97,83 @@ test('inspect/evaluate await, mutate, bound values, report logs/errors, reject s
     });
     expect(stale).toContain('changed');
     await ready(page);
-    await expect(page.frameLocator('iframe').locator('h1')).toHaveText('Hello');
+    await expect(page.frameLocator('#preview').locator('h1')).toHaveText('Hello');
     await page.evaluate(() => session.evaluate({code: 'for(let i=0;i<300;i++)console.warn(i)'}));
-    expect(await page.evaluate(() => session.getErrors({limit: 500}).length)).toBeLessThanOrEqual(200);
+    expect(await page.evaluate(() => session.getLogs({limit: 500}).length)).toBe(200);
+});
+
+test('控制台保留最近日志，警告和错误输出只进入日志列表，刷新清空调试记录', async ({page}) => {
+    await setup(page, [{path: 'site/index.html', mimeType: 'text/html', content: '<h1>Console</h1>'}]);
+    await page.evaluate(() => session.evaluate({code: `
+        console.log('start', {count: 2});
+        console.info('info');
+        console.debug('debug');
+        console.warn('warning');
+        console.error('failure');
+    `}));
+    const logs = await page.evaluate(() => session.getLogs());
+    expect(logs.map(entry => entry.kind)).toEqual(['console.log', 'console.info', 'console.debug', 'console.warn', 'console.error']);
+    expect(logs[0].value).toEqual(['start', {count: 2}]);
+    expect(await page.evaluate(() => session.getErrors())).toEqual([]);
+    expect(await page.evaluate(() => session.getLogs({limit: 2}))).toEqual(logs.slice(-2));
+    expect(await page.evaluate(since => session.getLogs({since}), logs.at(-1).timestamp + 1)).toEqual([]);
+    await page.evaluate(() => session.evaluate({code: 'for (let i = 0; i < 250; i++) console.log(i);'}));
+    const recent = await page.evaluate(() => session.getLogs({limit: 200}));
+    expect(recent).toHaveLength(200);
+    expect(recent[0].value).toEqual([50]);
+    expect(recent.at(-1).value).toEqual([249]);
+    await page.evaluate(() => session.refresh());
+    expect(await page.evaluate(() => [session.getLogs(), session.getErrors()])).toEqual([[], []]);
+});
+
+test('外链普通脚本和模块的运行时错误指向工作区原文件和行号', async ({page}) => {
+    await setup(page, [
+        {path: 'site/index.html', mimeType: 'text/html', content: '<script src="js/plain.js"></script><script type="module" src="js/main.js"></script>'},
+        {path: 'site/js/plain.js', mimeType: 'text/javascript', content: 'const plain = 1;\nthrow new Error("plain failure");'},
+        {path: 'site/js/main.js', mimeType: 'text/javascript', content: 'import "./dep.js";\nconst moduleValue = 2;\nthrow new Error("module failure");'},
+        {path: 'site/js/dep.js', mimeType: 'text/javascript', content: 'export default 0;'},
+    ], {onDemand: true});
+    await expect.poll(() => page.evaluate(() => session.getErrors().map(entry => entry.value?.stack))).toEqual(expect.arrayContaining([
+        expect.stringContaining('site/js/plain.js:2:'),
+        expect.stringContaining('site/js/main.js:3:'),
+    ]));
+});
+
+test('内联脚本与外部语法错误保留原始行号，静态资源缺失可定位', async ({page}) => {
+    await setup(page, [
+        {path: 'site/index.html', mimeType: 'text/html', content: '<body>\n<script>\nthrow new Error("inline");\n</script>\n<script src="bad.js"></script><img src="missing.png">'},
+        {path: 'site/bad.js', mimeType: 'text/javascript', content: 'const x = 1;\nconst broken = ;'},
+    ]);
+    await expect.poll(() => page.evaluate(() => session.getErrors().map(entry => entry.location))).toEqual(expect.arrayContaining([
+        expect.stringMatching(/^site\/index.html:3:/), expect.stringMatching(/^site\/bad.js:2:/),
+    ]));
+    expect(await page.evaluate(() => session.getRequests())).toContainEqual(expect.objectContaining({workspacePath: 'site/missing.png', status: 404}));
+});
+
+test('调试输出保留原始堆栈、资源地址和请求失败信息', async ({page}) => {
+    await page.route('https://assets.example.invalid/**', route => route.abort());
+    await setup(page, [
+        {path: 'site/index.html', mimeType: 'text/html', content: '<body><img src="dot.svg?size=2#icon"><script>\nwindow.problem = new Error("inline"); throw problem;\n</script></body>'},
+        {path: 'site/dot.svg', mimeType: 'image/svg+xml', content: '<svg xmlns="http://www.w3.org/2000/svg"/>'},
+    ]);
+    const raw = await page.frameLocator('#preview').locator('body').evaluate(async () => {
+        const url = 'https://assets.example.invalid/img?v=1&v=2#tile';
+        const image = new Image();
+        document.body.append(image);
+        image.src = url;
+        await image.decode().catch(() => {});
+        const failure = await fetch(url).catch(error => error.message);
+        return {stack: window.problem.stack, failure, url, image: document.querySelector('img').src};
+    });
+    expect(raw.image).toMatch(/\/site\/dot\.svg\?size=2#icon$/);
+    await expect.poll(() => page.evaluate(() => session.getErrors())).toEqual(expect.arrayContaining([
+        expect.objectContaining({kind: 'runtime', value: expect.objectContaining({stack: raw.stack})}),
+        expect.objectContaining({kind: 'resource', value: expect.objectContaining({url: raw.url})}),
+    ]));
+    await expect.poll(() => page.evaluate(() => session.getRequests())).toEqual(expect.arrayContaining([
+        expect.objectContaining({workspacePath: 'site/dot.svg', status: 200}),
+        expect.objectContaining({url: raw.url, kind: 'fetch', error: raw.failure}),
+    ]));
 });
 
 test('full file replacement refreshes dependencies, latest update wins, reset retains files and dispose detaches', async ({page}) => {
@@ -97,15 +183,16 @@ test('full file replacement refreshes dependencies, latest update wins, reset re
         await Promise.all([session.setFiles(files), session.setFiles(modified)]);
     });
     await ready(page);
-    await expect(page.frameLocator('iframe').locator('h1')).toHaveCSS('color', 'rgb(1, 2, 3)');
+    await expect(page.frameLocator('#preview').locator('h1')).toHaveCSS('color', 'rgb(1, 2, 3)');
     await page.evaluate(async () => { session.reset(); await session.open('site/index.html'); });
     await ready(page);
-    await expect(page.frameLocator('iframe').locator('h1')).toHaveCSS('color', 'rgb(1, 2, 3)');
+    await expect(page.frameLocator('#preview').locator('h1')).toHaveCSS('color', 'rgb(1, 2, 3)');
     await page.evaluate(() => session.setFiles([]));
     expect(await page.evaluate(() => session.getState().error)).toContain('File not found');
-    await expect(page.frameLocator('iframe').locator('body')).toBeEmpty();
+    await expect(page.frameLocator('#preview').locator('body')).toBeEmpty();
     await page.evaluate(() => { detach(); session.dispose(); session.dispose(); });
     expect(await page.evaluate(() => session.getState())).toMatchObject({disposed: true, attached: false, path: ''});
+    await expect(page.locator('iframe[hidden]')).toHaveCount(0);
 });
 
 test('Markdown preview and nested CSS imports resolve from their referencing file', async ({page}) => {
@@ -113,10 +200,10 @@ test('Markdown preview and nested CSS imports resolve from their referencing fil
         {path: 'docs/readme.md', mimeType: 'text/markdown', content: '# Markdown\n\n![tile](../images/tile.svg)\n\n[Next](../site/pages/next.html)'},
         ...files,
     ]);
-    await expect(page.frameLocator('iframe').getByRole('heading', {name: 'Markdown'})).toBeVisible();
-    expect(await page.frameLocator('iframe').locator('img').evaluate((image) => image.naturalWidth)).toBe(7);
-    await page.frameLocator('iframe').getByRole('link', {name: 'Next'}).click();
-    await expect(page.frameLocator('iframe').locator('h1')).toHaveText('Next page');
+    await expect(page.frameLocator('#preview').getByRole('heading', {name: 'Markdown'})).toBeVisible();
+    expect(await page.frameLocator('#preview').locator('img').evaluate((image) => image.naturalWidth)).toBe(7);
+    await page.frameLocator('#preview').getByRole('link', {name: 'Next'}).click();
+    await expect(page.frameLocator('#preview').locator('h1')).toHaveText('Next page');
 });
 
 test('open waits for readiness and inspect summarizes visible controls without password values', async ({page}) => {
@@ -220,7 +307,7 @@ test('按需预览仅检查依赖，内容未变保留表单，批量变更只�
         {path: 'site/index.html', mimeType: 'text/html', content: '<input><h1>标题</h1><link rel="stylesheet" href="css/main.css"><link rel="stylesheet" href="late.css">'},
         ...files.slice(1),
     ], {onDemand: true});
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('#preview');
     const revision = () => page.evaluate(() => session.getState().revision);
     const initial = await revision();
     await frame.locator('input').fill('保留');
@@ -251,6 +338,7 @@ test('按需预览仅检查依赖，内容未变保留表单，批量变更只�
     });
     await expect(frame.locator('body')).toHaveCSS('background-color', 'rgb(1, 2, 3)');
     await expect(frame.locator('h1')).toHaveCSS('color', 'rgb(7, 8, 9)');
+    await ready(page);
     expect(await revision()).toBe(initial + 1);
     await page.evaluate(async () => {
         files.push({path: 'site/late.css', mimeType: 'text/css', content: 'h1{font-size:37px}'});
@@ -277,7 +365,7 @@ test('动态读取按页面路径解析，模块按自身路径导入，无版�
         {path: 'shared.json', mimeType: 'application/json', content: '{"count":42}'},
         files.find(file => file.path === 'images/tile.svg'),
     ], {onDemand: true, withStat: false});
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('#preview');
     await expect(frame.locator('h1')).toHaveText('模块');
     const initial = await page.evaluate(() => session.getState().revision);
     const values = await frame.locator('body').evaluate(async () => {
@@ -285,7 +373,7 @@ test('动态读取按页面路径解析，模块按自身路径导入，无版�
         const cloned = await fetch(new Request('./data/file%20one.txt').clone()).then(r => r.text());
         const count = await new Promise((resolve, reject) => {
             const xhr = new XMLHttpRequest();
-            xhr.open('GET', '../shared.json');
+            xhr.open('GET', '../shared.json?v=1#part');
             xhr.responseType = 'json';
             xhr.onload = () => resolve(xhr.response.count);
             xhr.onerror = () => reject(new Error('XHR 失败'));
@@ -297,12 +385,24 @@ test('动态读取按页面路径解析，模块按自身路径导入，无版�
             image.onerror = () => reject(new Error('图片加载失败'));
             image.src = '../images/tile.svg';
         });
+        await fetch('?mode=test#page');
         const missing = await fetch('missing.json');
-        const escaped = await fetch('../../escape.txt');
-        const external = await fetch('https://preview.example.invalid/outside.txt').then(r => r.text());
-        return [text, cloned, count, image.naturalWidth, missing.status, escaped.status, external];
+        await fetch('../../escape.txt').catch(() => {});
+        const external = await fetch('https://preview.example.invalid/outside.txt?token=private-query#private-fragment').then(r => r.text());
+        return [text, cloned, count, image.naturalWidth, missing.status, external];
     });
-    expect(values).toEqual(['动态内容', '动态内容', 42, 7, 404, 404, 'external']);
+    expect(values).toEqual(['动态内容', '动态内容', 42, 7, 404, 'external']);
+    await expect.poll(() => page.evaluate(() => session.getRequests())).toEqual(expect.arrayContaining([
+        expect.objectContaining({url: './data/file%20one.txt?cache=1#fragment', workspacePath: 'site/data/file one.txt', method: 'GET', status: 200, durationMs: expect.any(Number)}),
+        expect.objectContaining({kind: 'workspace', workspacePath: 'site/data/file one.txt', size: 12}),
+        expect.objectContaining({url: '../shared.json?v=1#part', workspacePath: 'shared.json', method: 'GET', status: 200}),
+        expect.objectContaining({url: 'missing.json', workspacePath: 'site/missing.json', method: 'GET', status: 404}),
+        expect.objectContaining({url: 'https://preview.example.invalid/outside.txt?token=private-query#private-fragment', method: 'GET', status: 200}),
+    ]));
+    const requests = await page.evaluate(() => session.getRequests());
+    expect(requests).toContainEqual(expect.objectContaining({url: '?mode=test#page', workspacePath: 'site/index.html'}));
+    expect(await page.evaluate(() => session.getRequests({limit: 2}))).toEqual(requests.slice(-2));
+    expect(await page.evaluate(since => session.getRequests({since}), requests.at(-1).timestamp + 1)).toEqual([]);
     expect(await page.evaluate(() => session.getDependencies())).toEqual(expect.arrayContaining([
         'site/scripts/lib/title.js', 'site/data/file one.txt', 'shared.json', 'images/tile.svg', 'site/missing.json',
     ]));
@@ -315,6 +415,9 @@ test('动态读取按页面路径解析，模块按自身路径导入，无版�
     });
     expect(await page.evaluate(() => session.getState().revision)).toBe(initial + 1);
     await expect(frame.locator('h1')).toHaveText('模块');
+    expect(await page.evaluate(() => session.getRequests().map(entry => entry.workspacePath))).toEqual([
+        'site/index.html', 'site/scripts/main.js', 'site/scripts/lib/title.js',
+    ]);
     await page.evaluate(() => session.dispose());
 });
 
@@ -338,7 +441,7 @@ test('普通脚本和模块均可动态导入，嵌套模块中的资源相对 i
         {path: 'web/js/lib/value.txt', mimeType: 'text/plain', content: '模块资源'},
         {...files.find(file => file.path === 'images/tile.svg'), path: 'web/js/lib/tile.svg'},
     ], {onDemand: true});
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('#preview');
     await expect(frame.locator('body')).toHaveAttribute('data-inline', '内联');
     await expect(frame.locator('body')).toHaveAttribute('data-plain', '外链');
     await expect(frame.locator('body')).toHaveAttribute('data-fetched', '模块资源');
@@ -354,13 +457,14 @@ test('经典和模块 Worker 都能接收启动期间发送的消息，模块 Wo
         {path: 'web/js/classic.js', mimeType: 'text/javascript', content: 'onmessage = e => postMessage(e.data + 1)'},
         {path: 'web/js/module.js', mimeType: 'text/javascript', content: `
             import {n} from "./dep.js";
-            const response = await fetch(new URL("./test.txt", import.meta.url));
-            const text = await response.text();
-            self.onmessage = e => postMessage(text + (e.data + n));`},
+            self.onmessage = async e => {
+                const response = await fetch(new URL("./test.txt", import.meta.url));
+                postMessage(await response.text() + (e.data + n));
+            };`},
         {path: 'web/js/test.txt', mimeType: 'text/plain', content: '结果'},
         {path: 'web/js/dep.js', mimeType: 'text/javascript', content: 'export const n = 2'},
     ], {onDemand: true});
-    const body = page.frameLocator('iframe').locator('body');
+    const body = page.frameLocator('#preview').locator('body');
     await body.evaluate(el => {
         for (const type of ['classic', 'module']) {
             const worker = new Worker('./js/' + type + '.js', {type});
@@ -391,7 +495,7 @@ test('动态创建脚本、样式和音频，并从 srcset 加载图片', async 
         const header = [82,73,70,70,116,0,0,0,87,65,86,69,102,109,116,32,16,0,0,0,1,0,1,0,64,31,0,0,64,31,0,0,1,0,8,0,100,97,116,97,80,0,0,0];
         files.push({path: 'web/tone.wav', mimeType: 'audio/wav', content: new Blob([new Uint8Array([...header, ...Array(80).fill(128)])])});
     });
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('#preview');
     const body = frame.locator('body');
     await body.evaluate(el => {
         for (const [src, type] of [['main.js', 'text/javascript'], ['js/mod.js', 'module']]) {
@@ -415,6 +519,30 @@ test('动态创建脚本、样式和音频，并从 srcset 加载图片', async 
     await expect.poll(() => frame.locator('img').evaluate(img => img.naturalWidth)).toBe(7);
 });
 
+test('动态 HTML 图片、样式标签和行内背景均按预览页目录加载', async ({page}) => {
+    await setup(page, [
+        {path: 'web/index.html', mimeType: 'text/html', content: '<main></main><div id="sheet"></div><div id="direct"></div><div id="property"></div>'},
+        files.find(file => file.path === 'images/tile.svg'),
+    ], {onDemand: true});
+    const frame = page.frameLocator('#preview');
+    await frame.locator('main').evaluate(main => {
+        main.innerHTML = '<img src="../images/tile.svg">';
+        main.insertAdjacentHTML('beforeend', '<img src="../images/tile.svg?second">');
+        const style = document.createElement('style');
+        style.textContent = '#sheet { background-image: url("../images/tile.svg") }';
+        document.head.append(style);
+        document.querySelector('#direct').style.backgroundImage = 'url(../images/tile.svg)';
+        document.querySelector('#property').style.setProperty('background-image', 'url(../images/tile.svg)', 'important');
+    });
+    await expect.poll(() => frame.locator('main img').evaluateAll(images => images.map(image => image.naturalWidth))).toEqual([7, 7]);
+    const tile = await frame.locator('main img').first().evaluate(image => image.src);
+    expect(tile).toMatch(/\/images\/tile\.svg$/);
+    for (const id of ['sheet', 'direct', 'property']) {
+        await expect(frame.locator('#' + id)).toHaveCSS('background-image', 'url("' + tile + '")');
+    }
+    expect(await page.evaluate(() => session.getDependencies())).toContain('images/tile.svg');
+});
+
 test('越界静态资源不请求宿主，动态读取区分缺失和超预算', async ({page}) => {
     const requests = [];
     await page.route('**/outside-*', route => {
@@ -428,15 +556,12 @@ test('越界静态资源不请求宿主，动态读取区分缺失和超预算',
             <body><img src="../../outside-img.png"><script src="../../outside-app.js"></script>`},
         {path: 'web/big.txt', mimeType: 'text/plain', content: 'x'.repeat(4096)},
     ], {onDemand: true, maxBytes: 2048});
-    const statuses = await page.frameLocator('iframe').locator('body').evaluate(async () => {
-        await new Promise(resolve => {
-            if (document.readyState === 'complete') resolve();
-            else window.addEventListener('load', resolve, {once: true});
-        });
-        return Promise.all(['missing.txt', 'big.txt'].map(async path => (await fetch(path)).status));
-    });
+    const statuses = await page.frameLocator('#preview').locator('body').evaluate(() =>
+        Promise.all(['missing.txt', 'big.txt'].map(async path => (await fetch(path)).status)));
     expect(statuses).toEqual([404, 413]);
-    expect(requests).toEqual([]);
+    // 浏览器会将越界 URL 解析至沙箱源，但不可从宿主或工作区读取。
+    const {sandboxOrigin} = await page.evaluate(() => session.getState());
+    expect([...new Set(requests.map(url => new URL(url).origin))]).toEqual([sandboxOrigin]);
     expect(await page.evaluate(() => reads.some(path => path.includes('outside-')))).toBe(false);
 });
 
@@ -445,6 +570,6 @@ test('静态导入的模块缺失时预览仍能就绪并显示正文', async ({
         {path: 'web/index.html', mimeType: 'text/html', content: '<h1>正文</h1><script type="module" src="entry.js"></script>'},
         {path: 'web/entry.js', mimeType: 'text/javascript', content: 'import "./missing.js";'},
     ], {onDemand: true});
-    await expect(page.frameLocator('iframe').locator('h1')).toHaveText('正文');
+    await expect(page.frameLocator('#preview').locator('h1')).toHaveText('正文');
     expect(await page.evaluate(() => session.getDependencies())).toContain('web/missing.js');
 });

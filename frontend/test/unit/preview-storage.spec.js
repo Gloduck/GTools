@@ -1,4 +1,7 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 const content = `<script>
     window.initial = [localStorage.getItem('level'), sessionStorage.getItem('tab')];
@@ -23,197 +26,74 @@ const content = `<script>
     }
 </script><h1>Game</h1>`;
 
-async function setup(page, workspace = 'one', html = content) {
+test.beforeEach(async ({page}) => {
+    await page.context().route('**/storage-probe.html', route =>
+        route.fulfill({contentType: 'text/html', body: '<!doctype html><body id="storage"></body>'}));
+});
+
+async function setup(page, provider = 'google') {
     await page.goto('/test/runtime-harness.html');
-    await page.evaluate(async ({content, workspace}) => {
+    await page.evaluate(async ({content, provider}) => {
         const {createPreviewSession} = await import('/src/shared/preview/index.js');
-        const {createPreviewStorage} = await import('/src/shared/preview/storage.js');
-        window.storage = createPreviewStorage({workspace: () => ({id: workspace, name: 'Workspace'})});
         window.session = createPreviewSession({
-            storage,
+            sandbox: {provider},
             readFile: () => ({mimeType: 'text/html', content}),
         });
-        session.attachFrame(document.body.appendChild(document.createElement('iframe')));
+        const frame = document.body.appendChild(document.createElement('iframe'));
+        frame.id = 'game';
+        session.attachFrame(frame);
         await session.open('game/index.html');
-    }, {content: html, workspace});
-    return page.frameLocator('iframe').locator('h1');
+    }, {content, provider});
+    return page.frameLocator('#game').locator('h1');
 }
 
-test('首次预览静态页面不创建持久化存储记录', async ({page}) => {
-    const heading = await setup(page, 'one', '<h1>Static</h1>');
-    await expect(heading).toHaveText('Static');
-    expect(await page.evaluate(async () => [
-        await storage.list(), Object.keys(localStorage).filter(key => key.startsWith('preview-storage:')),
-    ])).toEqual([[], []]);
-});
+// 退出后在原来的沙箱来源检查存储。探测页不运行项目代码，不创建数据库。
+async function storageProbe(page) {
+    await page.evaluate(() => {
+        const probe = document.createElement('iframe');
+        probe.id = 'probe';
+        probe.src = new URL('/storage-probe.html', document.querySelector('#game, .preview-frame').src).href;
+        document.body.append(probe);
+    });
+    return () => page.frameLocator('#probe').locator('#storage').evaluate(async () => [
+        localStorage.getItem('level'), sessionStorage.getItem('tab'), (await indexedDB.databases()).map(db => db.name),
+    ]);
+}
 
-test('旧版库缺少目录记录时仍复用原库，打开后补全目录信息', async ({page}) => {
-    const game = await setup(page);
-    await page.evaluate(async () => {
-        const request = indexedDB.open(session.getStorageConfig().prefix + 'db:game', 1);
-        request.onupgradeneeded = () => request.result.createObjectStore('scores').put(13, 'best');
-        await new Promise((resolve, reject) => {
-            request.onsuccess = () => { request.result.close(); resolve(); };
-            request.onerror = () => reject(request.error);
+for (const [provider, exit] of [['codesandbox', 'reset'], ['codesandbox', 'dispose'], ['google', 'reset']]) {
+    test(`${provider} 刷新保留原生数据，${exit} 后清理当前来源数据`, async ({page}) => {
+        const game = await setup(page, provider);
+        await game.evaluate(async () => {
+            localStorage.level = '7';
+            sessionStorage.tab = 'main';
+            await score(42);
         });
+        await page.evaluate(() => session.refresh());
+        expect(await game.evaluate(async () => [...initial, await score()])).toEqual(['7', 'main', 42]);
+        // 项目保留打开的连接，退出必须卸载项目才能完成删库。
+        await game.evaluate(async () => { window.db = await result(indexedDB.open('game')); });
+        const inspect = await storageProbe(page);
+        const saved = ['7', 'main', ['game']];
+        expect(await inspect()).toEqual(saved);
+        await page.evaluate(exit => session[exit](), exit);
+        await expect(page.locator('iframe:not(#game):not(#probe)')).toHaveCount(0);
+        expect(await inspect()).toEqual([null, null, []]);
     });
-    expect(await page.evaluate(() => storage.list())).toHaveLength(1);
-    expect(await game.evaluate(() => score())).toBe(13);
-    expect(await page.evaluate(() => storage.list())).toMatchObject([{workspaceName: 'Workspace', path: 'game'}]);
-    expect(await game.evaluate(() => indexedDB.databases())).toEqual([{name: 'game', version: 1}]);
-});
+}
 
-test('localStorage 写满后 IndexedDB 存档仍能跨窗口查找、读取和清除', async ({page, context}) => {
-    const errors = [];
-    page.on('pageerror', error => errors.push(error.message));
-    const game = await setup(page);
-    const size = await page.evaluate(() => {
-        // 逐步填满浏览器真实配额，连清除标记也无法写入。
-        let size = 0;
-        for (let step = 8 * 1024 * 1024; step; step >>= 1) {
-            try {
-                localStorage.setItem('pad', 'a'.repeat(size + step));
-                size += step;
-            } catch (error) {
-                if (error.name !== 'QuotaExceededError') throw error;
-            }
-        }
-        return size;
-    });
-    await game.evaluate(() => score(17));
-    expect(await page.evaluate(() => localStorage.getItem(session.getStorageConfig().prefix))).toBeNull();
-    const second = await context.newPage();
-    const other = await setup(second, 'two');
-    const entries = await second.evaluate(() => storage.list());
-    expect(entries).toMatchObject([{workspaceName: 'Workspace', workspaceId: 'one', path: 'game', localBytes: 0}]);
-    expect(entries[0].dbBytes).toBeGreaterThan(0);
-    await page.evaluate(() => session.refresh());
-    expect(await game.evaluate(() => score())).toBe(17);
-    await game.evaluate(async () => {
-        sessionStorage.tab = 'old';
-        window.connection = await result(indexedDB.open('game'));
-    });
-    await other.evaluate(() => score(23));
-    await second.evaluate(id => storage.clear([id]), entries[0].id);
-    await expect.poll(() => game.evaluate(() => sessionStorage.tab)).toBeUndefined();
-    expect(await game.evaluate(() => indexedDB.databases())).toEqual([]);
-    expect(await other.evaluate(() => score())).toBe(23);
-    expect(await second.evaluate(() => localStorage.pad.length)).toBe(size);
-    expect(errors).toEqual([]);
-});
-
-test('页面自行 reload 后首段脚本读取最新快照，存储仍可读写', async ({page}) => {
+test('退出后立即重开同一来源，旧会话清理先于新页面加载', async ({page}) => {
     const game = await setup(page);
     await game.evaluate(async () => {
-        await score(12);
-        localStorage.level = '1';
-        sessionStorage.tab = 'first';
-        location.reload();
+        localStorage.level = 'old';
+        await score(1);
     });
-    await expect.poll(() => game.evaluate(() => initial)).toEqual(['1', 'first']);
-    expect(await game.evaluate(() => score())).toBe(12);
-    await game.evaluate(async () => {
-        localStorage.level = '2';
-        sessionStorage.tab = 'second';
-        await score(19);
+    await page.evaluate(() => {
+        session.reset();
+        return session.open('game/next.html');
     });
-    await page.evaluate(() => session.refresh());
-    expect(await game.evaluate(async () => [...initial, await score()])).toEqual(['2', 'second', 19]);
-});
-
-test('另一编辑器清除当前目录后自动重载，后续写入在两个编辑器中可见', async ({page, context}) => {
-    const game = await setup(page);
-    await game.evaluate(async () => {
-        localStorage.level = 'before';
-        await score(11);
-    });
-    const second = await context.newPage();
-    const other = await setup(second);
-    expect(await other.evaluate(() => initial[0])).toBe('before');
-    await other.evaluate(() => { sessionStorage.tab = 'other'; });
-    await page.evaluate(async () => {
-        const [entry] = await storage.list();
-        await storage.clear([entry.id]);
-    });
-    await expect.poll(() => other.evaluate(() => initial)).toEqual([null, null]);
-    expect(await other.evaluate(() => indexedDB.databases())).toEqual([]);
-    await other.evaluate(async () => {
-        localStorage.level = 'after';
-        await score(22);
-    });
-    await expect.poll(() => game.evaluate(() => localStorage.level)).toBe('after');
-    expect(await game.evaluate(() => score())).toBe(22);
-});
-
-test('同目录共享持久数据，刷新保留会话，重置、目录和工作区隔离', async ({page}) => {
-    const game = await setup(page);
-    expect(await game.evaluate(() => {
-        localStorage.level = 7;
-        sessionStorage.setItem('tab', 'main');
-        localStorage.setItem('old', 'a');
-        localStorage.removeItem('old');
-        return [localStorage.length, localStorage.key(0), localStorage.getItem('level'), sessionStorage.tab];
-    })).toEqual([1, 'level', '7', 'main']);
-    await game.evaluate(() => score(42));
-    await page.evaluate(() => session.refresh());
-    expect(await game.evaluate(() => initial)).toEqual(['7', 'main']);
-    await page.evaluate(() => session.open('game/other.html'));
-    expect(await game.evaluate(async () => [...initial, await score()])).toEqual(['7', 'main', 42]);
-    await page.evaluate(() => session.open('game/sub/index.html'));
     expect(await game.evaluate(async () => [...initial, await indexedDB.databases()])).toEqual([null, null, []]);
-    await game.evaluate(() => { localStorage.level = 'sub'; });
-    await page.evaluate(async () => { session.reset(); await session.open('game/index.html'); });
-    expect(await game.evaluate(() => initial)).toEqual(['7', null]);
-    await game.evaluate(() => { sessionStorage.tab = 'temporary'; });
-    await setup(page, 'two');
-    expect(await game.evaluate(async () => [...initial, await indexedDB.databases()])).toEqual([null, null, []]);
-    await setup(page);
-    expect(await game.evaluate(async () => [...initial, await score()])).toEqual(['7', null, 42]);
-    const spaces = await page.evaluate(() => storage.list());
-    const main = spaces.find(item => item.path === 'game');
-    expect(main.workspaceName).toBe('Workspace');
-    expect(main.localBytes).toBeGreaterThan(0);
-    expect(main.dbBytes).toBeGreaterThan(0);
-    // 清理非活动目录不能重载正在操作的页面。
-    await game.evaluate(() => { window.unsaved = 'draft'; });
-    await page.evaluate(id => storage.clear([id]), spaces.find(item => item.path === 'game/sub').id);
-    expect(await game.evaluate(() => [window.unsaved, localStorage.level])).toEqual(['draft', '7']);
-    expect(await page.evaluate(async () => (await storage.list()).map(item => item.id))).toEqual([main.id]);
-});
-
-test('宿主原生 API 可直接读写预览记录，刷新会读取宿主最新数据', async ({page}) => {
-    const game = await setup(page);
-    await game.evaluate(async () => {
-        localStorage.level = 'first';
-        sessionStorage.tab = 'main';
-        await score(17);
-    });
-    const saved = await page.evaluate(async () => {
-        const {prefix, sessionPrefix} = session.getStorageConfig();
-        const {name} = (await indexedDB.databases()).find(db => db.name.startsWith(prefix) && db.name.endsWith(':db:game'));
-        const request = indexedDB.open(name);
-        const db = await new Promise((resolve, reject) => {
-            request.onupgradeneeded = () => request.transaction.abort();
-            request.onerror = () => reject(request.error);
-            request.onsuccess = () => resolve(request.result);
-        });
-        const tx = db.transaction('scores', 'readwrite');
-        const store = tx.objectStore('scores');
-        const previous = store.get('best');
-        store.put(38, 'best');
-        db.close();
-        await new Promise((resolve, reject) => {
-            tx.oncomplete = resolve;
-            tx.onabort = () => reject(tx.error);
-        });
-        const data = [previous.result, localStorage.getItem(prefix + 'local:level'), sessionStorage.getItem(sessionPrefix + 'tab')];
-        localStorage.setItem(prefix + 'local:level', '</script><script>window.leaked=true</script>$&');
-        await session.refresh();
-        return data;
-    });
-    expect(saved).toEqual([17, 'first', 'main']);
-    expect(await game.evaluate(async () => [await score(), ...initial, !!window.leaked]))
-        .toEqual([38, '</script><script>window.leaked=true</script>$&', 'main', false]);
+    await game.evaluate(() => score(2));
+    expect(await game.evaluate(() => score())).toBe(2);
 });
 
 test('沙箱内同名数据库和 Web Storage 不可读写编辑器数据', async ({page}) => {
@@ -225,7 +105,7 @@ test('沙箱内同名数据库和 Web Storage 不可读写编辑器数据', asyn
         await editor.updateAiSession('private', {id: 'private'});
         await editor.close();
     });
-    expect(await page.locator('iframe').getAttribute('sandbox')).not.toContain('allow-same-origin');
+    expect(await page.locator('#game').getAttribute('sandbox')).toContain('allow-same-origin');
     expect(await page.evaluate(() => document.querySelector('iframe').contentDocument)).toBeNull();
     await page.evaluate(() => session.refresh());
     expect(await game.evaluate(async () => {
@@ -310,7 +190,7 @@ test('IndexedDB 缺失内联键同步抛错，重复键中止事务并取消剩�
     })).toEqual(['DataError', 'saved', 'ConstraintError', 'AbortError', true, 'ConstraintError', 0]);
 });
 
-test('独立窗口共享持久数据，保留独立会话，清除后旧窗口无法回写', async ({page}) => {
+test('独立窗口共享持久数据，保留独立会话，刷新保持沙箱来源', async ({page}) => {
     const game = await setup(page);
     await game.evaluate(() => { localStorage.level = '3'; sessionStorage.tab = 'main'; });
     await game.evaluate(() => score(10));
@@ -334,24 +214,14 @@ test('独立窗口共享持久数据，保留独立会话，清除后旧窗口�
     await game.evaluate(() => { localStorage.level = '5'; });
     await expect.poll(() => other.evaluate(() => [localStorage.level, sessionStorage.tab])).toEqual(['5', 'popup']);
 
-    await page.evaluate(async () => { session.reset(); await session.open('game/index.html'); });
-    await expect.poll(() => other.evaluate(() => initial)).toEqual(['5', null]);
-
-    await page.evaluate(async () => {
-        previewWindow.dispose();
-        const entry = (await storage.list()).find(item => item.path === 'game');
-        await storage.clear([entry.id]);
-    });
-    await expect.poll(() => game.evaluate(() => initial[0])).toBeNull();
-    await expect.poll(() => other.evaluate(() => {
-        try { localStorage.level = 'stale'; } catch (error) { return error.name; }
-    })).toMatch(/^(InvalidStateError|SecurityError)$/);
     await page.evaluate(() => session.refresh());
-    expect(await game.evaluate(async () => [initial[0], await indexedDB.databases()])).toEqual([null, []]);
+    await expect.poll(() => other.evaluate(() => initial)).toEqual(['5', 'popup']);
+    await popup.close();
 });
 
-test('编辑器预览存储面板清除选中目录并刷新当前文档', async ({page}) => {
+async function openEditorPreview(page) {
     await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'onLine', {value: false});
         if (window === window.top) localStorage.setItem('ui-locale', 'en-US');
     });
     await page.goto('/codeEditor');
@@ -367,35 +237,43 @@ test('编辑器预览存储面板清除选中目录并刷新当前文档', async
     await page.getByRole('button', {name: 'Open Browser Folder', exact: true}).click();
     await page.locator('.file-tree').getByTitle('game.html', {exact: true}).click();
     await page.getByRole('button', {name: 'Preview', exact: true}).click();
+    const selector = page.locator('.preview-provider');
+    await expect(page.locator('.preview-storage-button')).toHaveCount(0);
+    await selector.selectOption('codesandbox');
     const game = page.frameLocator('.preview-frame').locator('h1');
-    await game.evaluate(() => { localStorage.level = '9'; });
-    await game.evaluate(() => score(99));
-    await page.getByRole('button', {name: 'Refresh Preview', exact: true}).click();
-    await expect.poll(() => game.evaluate(() => initial[0])).toBe('9');
-    // 同名本地工作区与 OPFS 必须能区分。另一个连接暂时占用当前数据库。
-    await page.evaluate(async () => {
-        const {createPreviewStorage} = await import('/src/shared/preview/storage.js');
-        const other = createPreviewStorage({workspace: () => ({name: 'OPFS', id: 'local:7'})});
-        const {prefix, record} = await other.prepare('index.html');
-        localStorage.setItem(prefix, JSON.stringify(record));
-        localStorage.setItem(prefix + 'local:level', 'keep');
-        const db = (await indexedDB.databases()).find(item => item.name.endsWith(':db:game'));
-        const request = indexedDB.open(db.name);
-        window.blockingConnection = await new Promise(resolve => { request.onsuccess = () => resolve(request.result); });
+    await expect(page.locator('.preview-frame')).toHaveAttribute('src', /codesandbox\.io\/game.html/);
+    await expect(game).toHaveText('Game');
+    await expect(page.locator('.preview-storage-button')).toHaveCount(0);
+    await game.evaluate(async () => {
+        localStorage.level = '7';
+        sessionStorage.tab = 'main';
+        await score(42);
     });
-    await page.locator('.preview-storage-button').click();
-    const dialog = page.locator('.preview-storage-dialog');
-    await expect(dialog.getByRole('checkbox', {name: 'OPFS [local:7]'})).toBeVisible();
-    await dialog.getByRole('checkbox', {name: 'OPFS [opfs]'}).check();
-    await dialog.locator('.preview-storage-clear').click();
-    await expect(page.locator('form.editor-dialog .editor-dialog-message')).toContainText('OPFS [opfs]');
-    await page.locator('form.editor-dialog[aria-labelledby=editor-dialog-title] button.primary').click();
-    await expect(dialog.getByRole('status')).toContainText('Waiting for another window');
-    await expect(dialog.locator('.preview-storage-clear')).toBeDisabled();
-    await page.evaluate(() => blockingConnection.close());
-    await expect.poll(() => game.evaluate(() => initial[0])).toBeNull();
-    await expect(dialog.locator('.preview-storage-row')).toHaveCount(1);
-    await expect(dialog.getByRole('checkbox', {name: 'OPFS', exact: true})).toBeVisible();
-    expect(await game.evaluate(() => indexedDB.databases())).toEqual([]);
+    return storageProbe(page);
+}
+
+test('编辑器无本地模式和清理按钮，切换到 Google 会清空原来的独占存储', async ({page}) => {
+    const inspect = await openEditorPreview(page);
+    await expect(page.locator('.preview-provider option[value="local"]')).toHaveCount(0);
+    await page.locator('.preview-provider').selectOption('google');
+    await expect.poll(inspect).toEqual([null, null, []]);
+    await expect(page.getByRole('dialog')).toHaveCount(0);
     expect(await page.evaluate(() => localStorage.getItem('ui-locale'))).toBe('en-US');
+    await expect(page.locator('.preview-frame')).toHaveAttribute('src', /playground-projects\/[^/]+\/game\.html$/);
+    await expect(page.frameLocator('.preview-frame').locator('h1')).toHaveText('Game');
+});
+
+test('关闭内嵌预览后独立窗口仍可使用存档，最后一个窗口关闭时清理', async ({page}) => {
+    const inspect = await openEditorPreview(page);
+    const opened = page.waitForEvent('popup');
+    await page.locator('.preview-external-link').click();
+    const popup = await opened;
+    const game = popup.frameLocator('iframe').locator('h1');
+    await expect(game).toHaveText('Game');
+    await page.locator('.preview-header').getByRole('button', {name: 'Close', exact: true}).click();
+    await expect(page.locator('.preview-frame')).toHaveCount(0);
+    expect(await game.evaluate(() => score())).toBe(42);
+    expect(await inspect()).toEqual(['7', 'main', ['game']]);
+    await popup.close();
+    await expect.poll(inspect).toEqual([null, null, []]);
 });

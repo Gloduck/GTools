@@ -852,6 +852,10 @@
           <header class="preview-header">
             <span :title="previewPath">{{ tr(previewLabelKey) }} · {{ previewPath }}</span>
             <div class="preview-header-actions">
+              <select v-model="previewProvider" class="preview-provider" :title="tr('preview.provider')" :aria-label="tr('preview.provider')" @change="updatePreviewContent({ force: true })">
+                <option value="auto">{{ tr('preview.auto') }}{{ activeProvider && previewProvider === 'auto' ? ' · ' + tr('preview.' + activeProvider) : '' }}</option>
+                <option v-for="provider in sandboxProviders" :key="provider" :value="provider">{{ tr('preview.' + provider) }}</option>
+              </select>
               <button type="button" class="icon-button" :title="tr('preview.refresh')" :aria-label="tr('preview.refresh')" @click="updatePreviewContent({ force: true })">
                 <span class="codicon codicon-refresh" aria-hidden="true"></span>
               </button>
@@ -860,9 +864,6 @@
               </button>
               <button type="button" class="icon-button" :disabled="previewCapture.status === 'requesting'" :title="tr(previewCapture.status === 'active' ? 'preview.stopCapture' : 'preview.startCapture')" :aria-label="tr(previewCapture.status === 'active' ? 'preview.stopCapture' : 'preview.startCapture')" @click="togglePreviewCapture">
                 <span :class="['codicon', previewCapture.status === 'active' ? 'codicon-debug-stop' : 'codicon-device-camera']" aria-hidden="true"></span>
-              </button>
-              <button type="button" class="icon-button preview-storage-button" :title="tr('preview.storageTitle')" :aria-label="tr('preview.storageTitle')" @click="openStorageDialog">
-                <span class="codicon codicon-database" aria-hidden="true"></span>
               </button>
               <a v-if="previewPageUrl" class="icon-button preview-external-link" :href="previewPageUrl" target="_blank" rel="noopener noreferrer" :title="tr('preview.openNewTab')" :aria-label="tr('preview.openNewTab')">
                 <span class="codicon codicon-link-external" aria-hidden="true"></span>
@@ -959,56 +960,6 @@
         <button type="button" role="menuitem" @click="openGitFile(gitFileMenu.file, 'disk')">{{ tr('git.disk') }}</button>
         <button v-if="gitPanel?.disk === fileSession?.fileSystem" type="button" role="menuitem" @click="openGitFile(gitFileMenu.file, 'draft')">{{ tr('git.draft') }}</button>
       </template>
-    </div>
-    <div v-if="storageDialog.visible" class="editor-dialog-backdrop" role="presentation" @click.self="storageDialog.visible = false">
-      <section class="editor-dialog preview-storage-dialog" role="dialog" aria-modal="true" aria-labelledby="preview-storage-title" @keydown.esc.prevent.stop="storageDialog.visible = false">
-        <div class="editor-dialog-header">
-          <span class="codicon codicon-database" aria-hidden="true"></span>
-          <h2 id="preview-storage-title">{{ tr('preview.storageTitle') }}</h2>
-          <button class="icon-button" :aria-label="tr('action.close')" @click="storageDialog.visible = false"><span class="codicon codicon-close"></span></button>
-        </div>
-        <p class="editor-dialog-message">{{ tr('preview.storageHint') }}</p>
-        <div class="editor-dialog-input-row preview-storage-filter">
-          <input ref="storageSearch" v-model.trim="storageDialog.search" type="search" :placeholder="tr('preview.storageSearch')" :aria-label="tr('preview.storageSearch')" />
-          <select v-model="storageDialog.order" :aria-label="tr('preview.storageOrder')">
-            <option v-for="option in ['recent', 'largest', 'oldest']" :key="option" :value="option">{{ tr('preview.' + option) }}</option>
-          </select>
-        </div>
-        <div class="preview-storage-list">
-          <div class="preview-storage-head">
-            <input type="checkbox" :disabled="!storageRows.length" :checked="storageRows.length > 0 && selectedSpaces.length === storageRows.length" :indeterminate="selectedSpaces.length > 0 && selectedSpaces.length < storageRows.length" :aria-label="tr('preview.selectAll')" @change="storageDialog.selected = $event.target.checked ? storageRows.map(row => row.id) : []" />
-            <span>{{ tr('preview.directory') }}</span>
-            <span class="storage-date">{{ tr('preview.lastUsed') }}</span>
-            <span class="storage-size">{{ tr('preview.estimated') }}</span>
-          </div>
-          <p v-if="storageDialog.loading || !storageRows.length" role="status">{{ tr(storageDialog.loading ? 'preview.loading' : 'preview.empty') }}</p>
-          <div v-for="row of storageRows" v-else :key="row.id" class="preview-storage-row">
-            <input v-model="storageDialog.selected" type="checkbox" :value="row.id" :aria-label="row.label" />
-            <button class="storage-folder" :aria-expanded="storageDialog.expanded.has(row.id)" :title="row.label" @click="toggleStorageDetails(row.id)">
-              <span class="codicon" :class="storageDialog.expanded.has(row.id) ? 'codicon-chevron-down' : 'codicon-chevron-right'"></span>
-              <strong>{{ row.name }}</strong>
-              <small v-if="row.id === currentStorageId">{{ tr('preview.current') }}</small>
-              <span>{{ row.parent }}</span>
-            </button>
-            <span class="storage-date">{{ row.date }}</span>
-            <span class="storage-size">{{ FileUtils.formatFileSize(row.bytes) }}</span>
-            <button class="icon-button preview-storage-remove" :title="tr('preview.clear')" :aria-label="tr('preview.clear') + ' ' + row.label" :disabled="storageDialog.busy" @click="clearPreviewStorage([row])">
-              <span class="codicon codicon-trash"></span>
-            </button>
-            <div v-if="storageDialog.expanded.has(row.id)" class="storage-details">
-              <span>IndexedDB {{ FileUtils.formatFileSize(row.dbBytes) }}</span>
-              <span>localStorage {{ FileUtils.formatFileSize(row.localBytes) }}</span>
-            </div>
-          </div>
-        </div>
-        <p v-if="storageDialog.blocked" role="status">{{ tr('preview.storageBlocked') }}</p>
-        <p v-if="storageDialog.error" role="alert">{{ storageDialog.error }}</p>
-        <div class="editor-dialog-actions">
-          <span>{{ storageTotal }}</span>
-          <button @click="storageDialog.visible = false">{{ tr('action.close') }}</button>
-          <button class="primary danger preview-storage-clear" :disabled="storageDialog.busy || !selectedSpaces.length" @click="clearPreviewStorage(selectedSpaces)">{{ tr(storageDialog.busy ? 'preview.clearing' : 'preview.clearSelected') }}</button>
-        </div>
-      </section>
     </div>
     <div v-if="dialogState.visible" class="editor-dialog-backdrop" role="presentation" @click.self="dialogState.closeOnBackdrop && cancelDialog()">
       <form class="editor-dialog" role="dialog" aria-modal="true" aria-labelledby="editor-dialog-title" @submit.prevent="confirmDialog" @keydown.esc.prevent.stop="cancelDialog" @click.stop>
@@ -1256,7 +1207,7 @@ import {
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
 import { createPreviewSession, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
-import { createPreviewStorage } from "@/shared/preview/storage.js";
+import { sandboxProviders } from "@/shared/preview/sandbox.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
 import { NetworkLimit } from "@/shared/network-limit.js";
 import { enableEditorPwa } from "@/shared/pwa-install.js";
@@ -1344,7 +1295,6 @@ const AI_ATTACHMENT_MAX_COUNT = 10;
 const AI_TEXT_ATTACHMENT_MAX_FILE_SIZE = 2 * 1024 * 1024;
 const AI_ATTACHMENT_MAX_TOTAL_SIZE = 50 * 1024 * 1024;
 const AI_ATTACHMENT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp"]);
-const PREVIEW_INLINE_IMAGE_MAX_FILE_SIZE = 8 * 1024 * 1024;
 const AI_AGENTS_FILE_NAME = "AGENTS.md";
 const AI_AGENTS_MAX_CHARS = 30000;
 const AI_GLOBAL_PROMPT_MAX_CHARS = 10000;
@@ -1485,49 +1435,18 @@ const previewVisible = ref(false);
 const previewPageUrl = ref("");
 const editorDatabase = markRaw(new EditorDatabase());
 let localWorkspaceId;
-const previewStorage = createPreviewStorage({
-  workspace: async () => ({ name: rootName.value, id: rootKind.value === "opfs" ? "opfs" : await localWorkspaceId }),
-});
+const previewProvider = ref("auto");
+const activeProvider = ref(null);
 const previewSession = createPreviewSession({
-  storage: previewStorage,
+  sandbox: {
+    get provider() { return previewProvider.value; },
+    baseUrl: { google: import.meta.env.VITE_PREVIEW_GOOGLE_URL, codesandbox: import.meta.env.VITE_PREVIEW_CODESANDBOX_URL },
+  },
   readFile: readPreviewResource,
   stat: statPreviewResource,
   onNavigate: navigatePreviewDocument,
   maxFiles: WORKSPACE_REFERENCE_FILE_LIMIT,
   get maxBytes() { return fileSession.value?.fileSystem.policy.maxMemoryReadBytes; },
-});
-const storageDialog = reactive({
-  visible: false, busy: false, blocked: false, loading: false, search: "", order: "recent", error: "",
-  spaces: [], selected: [], expanded: new Set(),
-});
-const storageSearch = ref(null);
-const currentStorageId = ref(null);
-const storageRows = computed(() => {
-  const query = storageDialog.search.toLowerCase();
-  // 选择器只提供根目录名，同名工作区用固定编号区分，删除确认也沿用该标识。
-  const names = new Map();
-  for (const { workspaceName, workspaceId } of storageDialog.spaces) {
-    if (!names.has(workspaceName)) names.set(workspaceName, workspaceId);
-    else if (names.get(workspaceName) !== workspaceId) names.set(workspaceName, null);
-  }
-  return storageDialog.spaces.map(space => {
-    const root = names.get(space.workspaceName) === null ? `${space.workspaceName} [${space.workspaceId}]` : space.workspaceName;
-    const parts = space.path ? [root, ...space.path.split("/")] : [root];
-    const label = parts.join("/");
-    const name = parts.pop();
-    const date = space.lastAccessAt ? formatHistoryTime(space.lastAccessAt) : "—";
-    return { ...space, name, label, parent: parts.join(" / ") || "/", date };
-  }).filter(row => row.label.toLowerCase().includes(query)).sort((a, b) => {
-    if (storageDialog.order === "largest") return b.bytes - a.bytes;
-    return storageDialog.order === "oldest" ? a.lastAccessAt - b.lastAccessAt : b.lastAccessAt - a.lastAccessAt;
-  });
-});
-const selectedSpaces = computed(() => storageRows.value.filter(row => storageDialog.selected.includes(row.id)));
-const storageTotal = computed(() => {
-  const rows = selectedSpaces.value.length ? selectedSpaces.value : storageRows.value;
-  return tr(selectedSpaces.value.length ? "preview.selected" : "preview.total", {
-    count: rows.length, size: FileUtils.formatFileSize(rows.reduce((sum, row) => sum + row.bytes, 0)),
-  });
 });
 const previewCapture = ref(previewSession.getState().capture);
 const previewViewportHost = ref(null);
@@ -2046,52 +1965,6 @@ function openPreview(file = activeTextFile.value) {
   void updatePreviewContent({ force: true });
 }
 
-async function openStorageDialog() {
-  storageDialog.visible = true;
-  if (storageDialog.loading || storageDialog.busy) return;
-  Object.assign(storageDialog, { search: "", error: "", selected: [], expanded: new Set() });
-  void nextTick(() => storageSearch.value?.focus());
-  await loadPreviewSpaces();
-}
-
-async function loadPreviewSpaces() {
-  storageDialog.loading = true;
-  storageDialog.spaces = [];
-  try {
-    storageDialog.spaces = await previewStorage.list();
-  } catch (error) {
-    storageDialog.error = tr("preview.storageError", { message: error.message });
-  } finally {
-    storageDialog.loading = false;
-  }
-}
-
-function toggleStorageDetails(id) {
-  const expanded = storageDialog.expanded;
-  if (!expanded.delete(id)) expanded.add(id);
-}
-
-async function clearPreviewStorage(rows) {
-  if (!rows.length || storageDialog.busy) return;
-  const paths = rows.map(row => row.label).join("\n");
-  const warning = rows.some(row => row.id === currentStorageId.value) ? tr("preview.reloadWarning") : "";
-  if (!await showConfirm(tr("preview.clearConfirm", { paths, warning }), {
-    title: tr("preview.clear"), tone: "danger", confirmLabel: tr("preview.clear"),
-  })) return;
-  storageDialog.busy = true;
-  storageDialog.error = "";
-  try {
-    await previewStorage.clear(rows.map(row => row.id), () => { storageDialog.blocked = true; });
-    storageDialog.selected = [];
-  } catch (error) {
-    storageDialog.error = tr("preview.storageError", { message: error.message });
-  } finally {
-    storageDialog.blocked = false;
-    await loadPreviewSpaces();
-    storageDialog.busy = false;
-  }
-}
-
 function closePreview(path = previewOwnerPath.value) {
   if (previewOwnerPath.value !== path) return;
   previewRenderSerial += 1;
@@ -2140,7 +2013,7 @@ const previewWindow = createPreviewWindow(previewSession, {
 });
 
 previewSession.subscribe((state) => {
-  currentStorageId.value = previewSession.getStorageConfig()?.id;
+  activeProvider.value = state.provider;
   previewCapture.value = state.capture;
   previewViewport.value = state.viewport;
   previewDisplay.value = state.display;
@@ -2247,7 +2120,6 @@ async function readPreviewResource(path) {
   return {
     content,
     mimeType: getMimeType(file.name, "") || content.type || file.mimeType || "application/octet-stream",
-    inline: !isImageEntry(file) || content.size <= PREVIEW_INLINE_IMAGE_MAX_FILE_SIZE,
   };
 }
 
@@ -4613,7 +4485,7 @@ function collectFileNodes(nodes, maxItems = Number.POSITIVE_INFINITY) {
 }
 
 function handleGlobalCommandPaletteShortcut(event) {
-  if (dialogState.visible || storageDialog.visible) return;
+  if (dialogState.visible) return;
   if (event.isComposing) return;
   if (isShortcutEvent(settings.shortcuts.save, event)) {
     event.preventDefault();
@@ -8010,7 +7882,7 @@ function getAiAllToolDefinitions() {
     { type: "function", name: "read_files", requirements: ["workspace"], description: "Read 1–20 workspace text files including unsaved edits. Each result has its actual line range and next_cursor. Resume with cursors or read_file.", parameters: { type: "object", properties: { paths: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_READ_FILES, items: { type: "string" } }, offset: { type: "integer", minimum: 1, description: "First line per file (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines per file." }, cursors: { type: "object", additionalProperties: { type: "string" }, description: "Map requested paths to their next_cursor. Omit offset and limit when continuing." }, max_chars_per_file: fileReadCharLimit }, required: ["paths"] } },
     { type: "function", name: "read_image", requirements: ["workspace"], description: aiToolDescription("Read an image file and attach it to the next model turn for visual analysis.", "Use this for screenshots, diagrams, mockups, and other workspace image files. Do not use it for non-image files or oversized images."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
     { type: "function", name: "preview_get_state", description: "Read the visible internal preview's path, revision, bridge, page_state and sharing status. An attached bridge can precede DOMContentLoaded or window.load; application resources can still be loading after window.load.", parameters: { type: "object", properties: {} } },
-    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Open sandboxed HTML or Markdown with unsaved edits. Workspace assets support relative URLs, module and dynamic imports in local scripts, import.meta.url, dedicated workers, fetch GET/HEAD, async XHR GET and dynamic scripts, styles, images and media. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
+    { type: "function", name: "preview_open", requirements: ["workspace"], description: "Preview HTML or Markdown with unsaved edits. Requires an available sandbox service. Workspace resources load on demand via relative URLs. Root-relative paths depend on the provider. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Required workspace-relative preview file path." } }, required: ["path"] } },
     { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Reload the visible preview from current workspace content, including unsaved edits. Temporary DOM and script changes reset.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "preview_set_viewport", requirements: ["preview"], description: "Set the visible preview's layout size without reloading, or use reset to follow its container. Returns CSS viewport, displayed size and scale. Screenshots capture the scaled panel. Device hardware, input and user agent stay as configured.", parameters: { type: "object", properties: {
       width: { type: "integer", minimum: 1, maximum: PREVIEW_VIEWPORT_MAX_SIZE, description: "Layout width in CSS pixels; required unless reset=true." },
@@ -8028,10 +7900,14 @@ function getAiAllToolDefinitions() {
       args: { description: "Optional JSON-compatible value exposed as args." },
       timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: 30000, description: "Request timeout in milliseconds; defaults to 5000, minimum effective timeout 100." }
     }, required: ["code"] } },
-    { type: "function", name: "preview_get_errors", requirements: ["preview"], description: "Read buffered runtime and resource errors, unhandled rejections, and console warnings/errors for the current preview revision.", parameters: { type: "object", properties: {
+    ...[
+      ["preview_get_errors", "Read uncaught exceptions, unhandled promise rejections and resource load errors in the current preview. Script locations refer to workspace sources when available."],
+      ["preview_get_logs", "Read recent console output from the current preview, including log, info, debug, warn and error."],
+      ["preview_get_requests", "Read current preview requests with original URLs, resolved workspace paths, status, timing, available size and errors. No request headers or bodies."]
+    ].map(([name, description]) => ({ type: "function", name, requirements: ["preview"], description, parameters: { type: "object", properties: {
       limit: { type: "integer", minimum: 1, maximum: 200, description: "Maximum entries; defaults to 100." },
       since: { type: "number", minimum: 0, description: "Optional inclusive Unix timestamp in milliseconds." }
-    } } },
+    } } })),
     { type: "function", name: "preview_screenshot", requirements: ["workspace", "preview", "preview_capture"], description: "Attach a PNG of the visible preview viewport to the next model turn. Requires sharing enabled by the user; never bypass it via another capture method. With path, stage a new unsaved PNG before attaching. Existing paths fail; a staging failure attaches no image.", parameters: { type: "object", properties: {
       path: { type: "string", description: "New workspace-relative .png path. Omit or leave blank to attach only. The user saves staged files to disk." },
       timeout_ms: { type: "number", exclusiveMinimum: 0, maximum: 30000, description: "Capture timeout in milliseconds; defaults to 5000, minimum effective timeout 100." }
@@ -8251,6 +8127,8 @@ async function runAiToolCall(call, args = {}, session = getActiveAiSession(), si
       case "preview_inspect":
       case "preview_evaluate":
       case "preview_get_errors":
+      case "preview_get_logs":
+      case "preview_get_requests":
       case "preview_screenshot": {
         if (call.name === "preview_get_state" && !getAiRequirementStatus("preview").met) return okTool({ summary: tr("ai.summary.previewDetached"), ...getAiPreviewState() });
         const controller = new AbortController();
@@ -8312,7 +8190,7 @@ function okTool(result) {
 }
 
 function getAiPreviewState() {
-  const { content, pageState: page, ...state } = previewSession.getState();
+  const { content, documentRevision, sandboxOrigin, pageState: page, ...state } = previewSession.getState();
   return {
     ...state,
     page_state: {
@@ -8371,7 +8249,12 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
     if (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > maximum) throw new Error(`limit must be an integer from 1 to ${maximum}`);
   }
   if (name === "preview_evaluate" && (typeof args.code !== "string" || !args.code.trim())) throw new Error("code is required");
-  if (name === "preview_get_errors" && args.since !== undefined && (typeof args.since !== "number" || !Number.isFinite(args.since) || args.since < 0)) throw new Error("since must be a nonnegative Unix timestamp in milliseconds");
+  const records = {
+    preview_get_errors: ["errors", "ai.summary.previewErrors", previewSession.getErrors],
+    preview_get_logs: ["logs", "ai.summary.previewLogs", previewSession.getLogs],
+    preview_get_requests: ["requests", "ai.summary.previewRequests", previewSession.getRequests],
+  }[name];
+  if (records && args.since !== undefined && (typeof args.since !== "number" || !Number.isFinite(args.since) || args.since < 0)) throw new Error("since must be a nonnegative Unix timestamp in milliseconds");
 
   let destination = "";
   const hasScreenshotPath = args.path !== undefined && !(typeof args.path === "string" && !args.path.trim());
@@ -8425,10 +8308,11 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   rendered = { path: state.path, revision: state.revision, viewportRevision: state.viewportRevision };
   assertTarget();
   if (["preview_get_state", "preview_open", "preview_refresh"].includes(name)) return { summary: tr("ai.summary.previewConnected", { details: formatAiPreviewSummary(state) }), ...getAiPreviewState() };
-  if (name === "preview_get_errors") {
-    const errors = previewSession.getErrors({ limit: args.limit, since: args.since });
+  if (records) {
+    const [field, message, read] = records;
+    const entries = read({ limit: args.limit, since: args.since });
     assertTarget();
-    return { summary: tr("ai.summary.previewErrors", { count: errors.length, details: formatAiPreviewSummary(state) }), path: state.path, revision: state.revision, errors };
+    return { summary: tr(message, { count: entries.length, details: formatAiPreviewSummary(state) }), path: state.path, revision: state.revision, [field]: entries };
   }
   if (name === "preview_inspect" || name === "preview_evaluate") {
     const result = await awaitAiPreviewOperation(name === "preview_inspect"
@@ -8679,7 +8563,7 @@ function beforeUnload(event) {
 }
 
 function handlePageHide(event) {
-  if (!event?.persisted) previewStorage.reset();
+  if (!event.persisted) previewSession.reset();
   localExecutor.dispose();
   flushAiSessionChanges();
   cancelRunningSftpTasks();
@@ -11277,7 +11161,8 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view.preview-resizing .preview-frame { pointer-events: none; }
 .code-editor-view .preview-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); background: var(--panel); color: var(--muted); font-size: 12px; font-weight: 600; }
 .code-editor-view .preview-header > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.code-editor-view .preview-header-actions { display: flex; flex-shrink: 0; align-items: center; gap: 4px; }
+.code-editor-view .preview-header-actions { display: flex; min-width: 0; align-items: center; gap: 4px; }
+.code-editor-view .preview-provider { max-width: clamp(70px, 12vw, 134px); min-width: 0; height: 26px; padding: 0 3px; border: 1px solid var(--border); border-radius: 4px; background: var(--button); color: var(--text); font: inherit; }
 .code-editor-view .preview-external-link { display: inline-grid; place-items: center; border: 1px solid var(--border); border-radius: 4px; background: var(--button); color: var(--text); text-decoration: none; }
 .code-editor-view .preview-external-link:hover,
 .code-editor-view .preview-external-link:focus-visible { border-color: var(--button-hover-border); background: var(--button-hover); outline: none; }
@@ -11456,38 +11341,6 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .editor-dialog-input-row textarea { width: 100%; resize: vertical; min-height: 70px; border: 1px solid var(--border); border-radius: 5px; background: var(--input); color: var(--text); padding: 8px 9px; }
 .code-editor-view .editor-dialog-input-row textarea:focus { border-color: var(--accent-strong); outline: none; box-shadow: 0 0 0 1px var(--accent-strong); }
 .code-editor-view .editor-dialog-actions button:disabled { cursor: not-allowed; opacity: 0.55; }
-.code-editor-view .preview-storage-dialog { width: min(740px, 100%); grid-template-rows: auto auto auto minmax(80px, 1fr) auto; font-size: 13px; }
-.code-editor-view .preview-storage-dialog .editor-dialog-header button { margin-left: auto; }
-.code-editor-view .preview-storage-dialog .editor-dialog-message { color: var(--muted); }
-.code-editor-view .preview-storage-filter { grid-template-columns: minmax(0, 1fr) auto; }
-.code-editor-view .preview-storage-list { max-height: 48vh; overflow: auto; margin: 0 -18px; }
-.code-editor-view .preview-storage-head,
-.code-editor-view .preview-storage-row { display: grid; grid-template-columns: 18px minmax(0, 1fr) 128px 92px 28px; align-items: center; gap: 9px; padding: 9px 18px; border-top: 1px solid var(--border); }
-.code-editor-view .preview-storage-head { position: sticky; top: 0; background: var(--panel-soft); color: var(--muted); font-size: 12px; }
-.code-editor-view .preview-storage-list input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent-strong); }
-.code-editor-view .preview-storage-list p { text-align: center; color: var(--muted); }
-.code-editor-view .preview-storage-row:hover { background: var(--panel-soft); }
-.code-editor-view .storage-folder { display: grid; grid-template-columns: auto minmax(0, max-content) auto; justify-content: start; align-items: center; gap: 4px 7px; border: 0; padding: 0; background: transparent; text-align: left; }
-.code-editor-view .storage-folder > .codicon { grid-row: span 2; font-size: 13px; }
-.code-editor-view .storage-folder strong,
-.code-editor-view .storage-folder span:last-child { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-.code-editor-view .storage-folder small { color: var(--accent-strong); padding: 1px 5px; border-radius: 3px; background: var(--button-hover); }
-.code-editor-view .storage-folder span:last-child { grid-column: 2 / -1; color: var(--muted); font-size: 12px; }
-.code-editor-view .storage-date { color: var(--muted); font-size: 12px; }
-.code-editor-view .storage-size { text-align: right; font-variant-numeric: tabular-nums; }
-.code-editor-view .storage-details { display: flex; flex-wrap: wrap; gap: 6px 16px; grid-column: 2 / -1; padding-left: 20px; color: var(--muted); font-size: 12px; }
-.code-editor-view .preview-storage-dialog .editor-dialog-actions { align-items: center; flex-direction: row; flex-wrap: wrap; }
-.code-editor-view .preview-storage-dialog .editor-dialog-actions span { margin-right: auto; color: var(--muted); }
-.code-editor-view .preview-storage-dialog .editor-dialog-actions button { width: auto; }
-@media (max-width: 640px) {
-  .code-editor-view .preview-storage-head,
-  .code-editor-view .preview-storage-row { grid-template-columns: 16px minmax(0, 1fr) auto 26px; gap: 4px 6px; padding: 8px 12px; }
-  .code-editor-view .preview-storage-head .storage-date { display: none; }
-  .code-editor-view .preview-storage-row .storage-date { grid-column: 3; grid-row: 2; text-align: right; font-size: 10px; }
-  .code-editor-view .preview-storage-row .storage-size { grid-column: 3; grid-row: 1; }
-  .code-editor-view .preview-storage-row > :is(input, button) { grid-row: span 2; }
-  .code-editor-view .preview-storage-dialog .editor-dialog-actions span { flex-basis: 100%; }
-}
 .code-editor-view .ssh-dialog { width: min(620px, 100%); max-height: min(760px, calc(100vh - 36px)); overflow: auto; }
 .code-editor-view .ssh-dialog-grid { display: grid; grid-template-columns: minmax(0, 1fr) 120px; gap: 10px; }
 .code-editor-view .editor-dialog-actions { position: sticky; bottom: -18px; display: flex; justify-content: flex-end; gap: 8px; margin: 0 -18px -18px; padding: 12px 18px 18px; border-top: 1px solid var(--border); background: var(--panel); }

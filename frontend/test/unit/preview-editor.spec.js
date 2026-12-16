@@ -1,7 +1,12 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 async function openWorkspace(page, files) {
     await page.addInitScript(() => {
+        // 离线标记不应阻止浏览器尝试连接沙箱。
+        Object.defineProperty(navigator, 'onLine', {value: false});
         if (window === window.top) localStorage.setItem('ui-locale', 'en-US');
     });
     await page.goto('/codeEditor');
@@ -18,7 +23,7 @@ async function openWorkspace(page, files) {
             const handle = await directory.getFileHandle(name, {create: true});
             const writable = await handle.createWritable();
             if (typeof content === 'number') {
-                // 给有效 PNG 追加填充，验证超过内联限制的图片也可以实际解码。
+                // 给有效 PNG 追加填充，验证较大的二进制资源仍可解码。
                 const canvas = document.createElement('canvas');
                 canvas.width = 13;
                 canvas.height = 9;
@@ -47,7 +52,7 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
     await expect(frame.locator('h1')).toHaveText('Document A');
 
     await page.evaluate(() => { window.originalPreviewFrame = document.querySelector('.preview-frame'); });
-    // 暂停 B 的文件收集，验证收集期间不会被旧的 A 文档状态覆盖目标。
+    // 暂停 B 的样式请求，验证新文档可在样式表返回前开始加载。
     await page.evaluate(async () => {
         const {FileSession} = await import('/src/shared/file-system/index.js');
         const readText = FileSession.prototype.readText;
@@ -65,7 +70,7 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
     await expect(frame.locator('h1')).toHaveText('Document A');
     await page.getByRole('button', {name: 'Preview', exact: true}).click();
     await expect.poll(() => page.evaluate(() => window.previewReadBlocked)).toBe(true);
-    await expect(frame.locator('h1')).toHaveText('Document A');
+    await expect(page.locator('.preview-frame')).toHaveAttribute('src', /\/b\.html$/);
     await page.evaluate(() => window.releasePreviewRead());
     await expect(frame.locator('h1')).toHaveText('Document B');
     await expect(frame.locator('h1')).toHaveAttribute('data-script', 'saved');
@@ -79,7 +84,10 @@ test('固定预览仅在显式操作时切换目标，并同步未保存的脚�
     await page.getByRole('link', {name: 'Open in New Tab', exact: true}).click();
     const popup = await opened;
     await expect(popup.frameLocator('iframe').locator('h1')).toHaveAttribute('data-script', 'saved');
+    await page.bringToFront();
     await page.locator('.file-tree').getByTitle('app.js', {exact: true}).click();
+    // 文件树点击后异步读取文件，等 Monaco 切换模型再输入，避免覆盖原先的 HTML。
+    await expect(page.locator('.monaco-host:not(.diff-host) .view-lines')).toContainText('dataset.script');
     await page.getByLabel('Code editor', {exact: true}).getByRole('textbox', {name: 'Editor content', exact: true}).press('Control+A');
     await page.keyboard.insertText('document.querySelector("h1").dataset.script = "unsaved";');
     await expect(frame.locator('h1')).toHaveAttribute('data-script', 'unsaved');
@@ -134,9 +142,10 @@ for (const [path, content] of [
         await page.getByRole('button', {name: 'Preview', exact: true}).click();
         const frame = page.frameLocator('.preview-frame');
         await expect(frame.locator('h1')).toHaveText('Resources');
-        await expect(frame.getByAltText('Typed')).toHaveAttribute('src', /^data:image\/svg\+xml/);
+        await expect(frame.getByAltText('Typed')).toHaveAttribute('src', /typed\.asset$/);
         await expect.poll(() => frame.getByAltText('Typed').evaluate((image) => image.naturalWidth)).toBe(7);
-        await expect(frame.getByAltText('Large')).not.toHaveAttribute('src', /^data:/);
+        await expect(frame.getByAltText('Large')).toHaveAttribute('src', /large\.png$/);
+        await expect.poll(() => frame.getByAltText('Large').evaluate(image => image.naturalWidth)).toBe(13);
         if (path === 'resources.html') {
             await expect.poll(() => frame.locator('h1').evaluate(async node => {
                 const url = getComputedStyle(node).backgroundImage.match(/^url\("(.+)"\)$/)?.[1];

@@ -1,4 +1,7 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 test.use({
     channel: 'chromium',
@@ -37,7 +40,7 @@ test('native tab capture crops preview PNGs and supports stop/restart', async ({
         };
         await session.open('index.html');
     });
-    await expect(page.frameLocator('iframe').locator('#right')).toBeVisible();
+    await expect(page.frameLocator('iframe:not([hidden])').locator('#right')).toBeVisible();
     await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(240, 20, 180)');
 
     try {
@@ -287,7 +290,7 @@ test('原生共享在固定视口切换后保持同一文档和轨道，截图�
         await session.open('index.html');
         await session.setViewport({width: 1440, height: 900});
         window.originalViewportState = session.getState();
-        window.originalViewportSrcdoc = originalViewportFrame.srcdoc;
+        window.originalViewportSrc = originalViewportFrame.src;
         window.originalSentinel = (await session.evaluate({code: 'return sentinel'})).value;
     });
 
@@ -348,7 +351,7 @@ test('原生共享在固定视口切换后保持同一文档和轨道，截图�
             expect(await page.evaluate(async () => ({
                 calls: nativeViewportCapture.calls,
                 sameFrame: document.querySelector('iframe') === originalViewportFrame,
-                sameSource: originalViewportFrame.srcdoc === originalViewportSrcdoc,
+                sameSource: originalViewportFrame.src === originalViewportSrc,
                 sameRevision: session.getState().revision === originalViewportState.revision,
                 runtime: (await session.evaluate({
                     code: 'return {sameSentinel: sentinel === args, sameDocument: document === originalDocument, width: innerWidth, height: innerHeight}',

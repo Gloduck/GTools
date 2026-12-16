@@ -285,6 +285,8 @@ GitHub 文件系统集成测试可通过命令行参数或以下环境变量启�
 - 执行器连接：让 AI 在电脑或 Android 设备上执行命令，支持命令审批
 - 设置 URL 导入导出和 PWA 安装
 
+HTML 和 Markdown 预览需要可用的沙箱服务。自动模式先连接 UNPKG 上的 Google Playground Elements，连接失败后再尝试 CodeSandbox。预览按需读取工作区文件，资源请使用相对路径。正常关闭预览时，编辑器会尝试清空当前存储分区内该沙箱来源的 localStorage、sessionStorage 和 IndexedDB。多个 Google 预览可能共享这些数据。
+
 AI 创建或修改的文件默认停留在编辑器内存中，需要用户检查后手动保存。设置 URL 可能包含 API Key、密码或私钥，不要公开分享。
 
 ## Cloudflare 来源

@@ -1,4 +1,7 @@
 import {expect, test} from '@playwright/test';
+import {mockSandbox} from './preview-relay.js';
+
+test.beforeEach(async ({page}) => mockSandbox(page));
 
 async function setup(page, withContainer = true) {
     await page.goto('/test/runtime-harness.html');
@@ -38,10 +41,10 @@ test.afterEach(async ({page}) => {
 
 test('固定视口使用真实布局和媒体查询，容器缩放与恢复跟随不重建文档或丢失交互状态', async ({page}) => {
     await setup(page);
-    const frame = page.frameLocator('iframe');
+    const frame = page.frameLocator('iframe:not([hidden])');
     await frame.locator('#input').fill('保留用户输入');
     const initial = await page.evaluate(async () => ({
-        state: session.getState(), srcdoc: originalFrame.srcdoc,
+        state: session.getState(), src: originalFrame.src,
         token: (await session.evaluate({code: 'return sentinel.token'})).value,
     }));
     let viewportRevision = initial.state.viewportRevision;
@@ -70,16 +73,16 @@ test('固定视口使用真实布局和媒体查询，容器缩放与恢复跟�
         })).toEqual({ready: true, width: step.width, height: step.height});
         const current = await page.evaluate(() => ({
             state: session.getState(), sameFrame: document.querySelector('iframe') === originalFrame,
-            srcdoc: originalFrame.srcdoc,
+            src: originalFrame.src,
         }));
-        expect(current).toMatchObject({sameFrame: true, srcdoc: initial.srcdoc, state: {
+        expect(current).toMatchObject({sameFrame: true, src: initial.src, state: {
             revision: initial.state.revision, content: initial.state.content, ready: true, viewport: step.viewport,
         }});
         expect(current.state.display.scale).toBeCloseTo(step.scale, 8);
         expect(current.state.viewportRevision).toBeGreaterThan(viewportRevision);
         viewportRevision = current.state.viewportRevision;
 
-        const bounds = await page.locator('iframe').boundingBox();
+        const bounds = await page.locator('iframe:not([hidden])').boundingBox();
         expect(bounds.width).toBeCloseTo(step.width, 2);
         expect(bounds.height).toBeCloseTo(step.height, 2);
         const inspected = await page.evaluate(() => session.inspect({selector: '#target', includeStyles: true}));
@@ -109,14 +112,14 @@ test('非法视口尺寸拒绝且保持布局与版本，公开上限八千一�
     await setup(page);
     await page.evaluate(() => session.setViewport({width: 1440, height: 900}));
     expect(await page.evaluate(async () => (await import('/src/shared/preview/index.js')).PREVIEW_VIEWPORT_MAX_SIZE)).toBe(8192);
-    const before = await page.evaluate(() => ({state: session.getState(), style: originalFrame.style.cssText, srcdoc: originalFrame.srcdoc}));
+    const before = await page.evaluate(() => ({state: session.getState(), style: originalFrame.style.cssText, src: originalFrame.src}));
     for (const dimension of ['width', 'height']) {
         for (const invalid of [0, -1, 1.5, 8193, NaN, Infinity, '1440', undefined]) {
             const result = await page.evaluate(async ({dimension, invalid}) => {
                 let failure = null;
                 try { await session.setViewport({width: 1440, height: 900, [dimension]: invalid}); }
                 catch (error) { failure = error.name; }
-                return {failure, state: session.getState(), style: originalFrame.style.cssText, srcdoc: originalFrame.srcdoc};
+                return {failure, state: session.getState(), style: originalFrame.style.cssText, src: originalFrame.src};
             }, {dimension, invalid});
             expect(result).toEqual({failure: 'RangeError', ...before});
         }
@@ -151,10 +154,10 @@ test('重置恢复调用方样式并支持再次打开，销毁后宿主变化�
     await page.evaluate(() => session.setViewport({width: 1440, height: 900}));
     const reset = await page.evaluate(() => {
         session.reset();
-        return {state: session.getState(), originalStyle, style: originalFrame.style.cssText, srcdoc: originalFrame.srcdoc};
+        return {state: session.getState(), originalStyle, style: originalFrame.style.cssText, src: originalFrame.src};
     });
     expect(reset.style).toBe(reset.originalStyle);
-    expect(reset.srcdoc).toBe('');
+    expect(['', 'about:blank']).toContain(reset.src);
     expect(reset.state).toMatchObject({path: '', ready: false, disposed: false, attached: true, capture: {status: 'idle'}});
     await page.evaluate(() => session.open('index.html'));
     await expect.poll(() => page.evaluate(() => session.getState().viewportReady)).toBe(true);
@@ -239,14 +242,15 @@ test('容器隐藏时重载不等待截图视口，也不清空文档或阻塞�
         return session.getState();
     });
     expect(state).toMatchObject({ready: true, error: null, viewportReady: false});
-    expect(state.content).toContain('点击计数');
+    expect(state.content).toMatch(/\/index\.html$/);
+    await expect(page.frameLocator('#container iframe').locator('#target')).toHaveText('点击计数');
     expect((await page.evaluate(() => session.inspect({selector: 'body', limit: 5}))).value).toHaveProperty('elements');
-    expect(await page.evaluate(() => session.getErrors({limit: 15, since: 0}))).toEqual(expect.arrayContaining([
+    expect(await page.evaluate(() => session.getLogs({limit: 15, since: 0}))).toEqual(expect.arrayContaining([
         expect.objectContaining({kind: 'console.warn', value: ['隐藏时的日志']}),
     ]));
     await page.locator('#container').evaluate((container) => { container.style.display = ''; });
     await expect.poll(() => page.evaluate(() => session.getState().viewportReady)).toBe(true);
-    await expect(page.frameLocator('iframe').locator('body')).toHaveAttribute('data-retained', 'yes');
+    await expect(page.frameLocator('iframe:not([hidden])').locator('body')).toHaveAttribute('data-retained', 'yes');
     expect(await page.evaluate(() => session.getState().revision)).toBe(state.revision);
 });
 
@@ -262,7 +266,7 @@ test('宿主动画帧不执行时页面仍可加载检查和执行脚本', async
         try {
             session.attachFrame(document.querySelector('iframe'), {container: document.querySelector('div')});
             await session.open('index.html');
-            return {state: session.getState(), inspected: await session.inspect({selector: 'h1'}), logs: session.getErrors()};
+            return {state: session.getState(), inspected: await session.inspect({selector: 'h1'}), logs: session.getLogs()};
         } finally {
             window.requestAnimationFrame = requestFrame;
         }

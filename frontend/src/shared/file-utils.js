@@ -157,6 +157,57 @@ async function blobToText(value) {
     return new TextDecoder('utf-8').decode(await blob.arrayBuffer());
 }
 
+function detectTextBom(bytes) {
+    if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
+    if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
+    if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
+}
+
+// 可解码的字节也可能是二进制；保留制表符、换行和终端日志中的转义序列。
+function looksLikeBinary(text) {
+    if (text.startsWith('%PDF-')) return true;
+    const controls = text.match(/[\x01-\x07\x0e-\x19\x1c-\x1f\x7f]/g);
+    return (controls?.length ?? 0) * 100 > text.length;
+}
+
+function decodeTextChunk(decoder, bytes, stream = false) {
+    // UTF-8 中零字节就是 NUL，优先识别混有非法编码的二进制数据。
+    if (decoder.encoding === 'utf-8' && bytes.includes(0)) {
+        throw new FileSystemError('Source contains binary data', {code: 'NOT_TEXT'});
+    }
+    let text;
+    try {
+        text = decoder.decode(bytes, {stream});
+    } catch (cause) {
+        throw new FileSystemError(cause.message, {code: 'UNSUPPORTED_ENCODING', cause});
+    }
+    if (decoder.encoding !== 'utf-8' && text.includes('\0')) throw new FileSystemError('Source contains binary data', {code: 'NOT_TEXT'});
+    return text;
+}
+
+async function readTextDocument(blob, {fallbackEncoding = 'utf-8', utf8Only = false} = {}) {
+    // 先检查文件头，避免为明显的二进制文件读取全部内容。
+    const head = blob.size > 4096 ? blob.slice(0, 4096) : blob;
+    const bytes = new Uint8Array(await head.arrayBuffer());
+    const bom = detectTextBom(bytes);
+    const charset = blob.type.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1];
+    let decoder;
+    try {
+        decoder = new TextDecoder(bom || charset || fallbackEncoding, {fatal: true});
+    } catch (cause) {
+        throw new FileSystemError(cause.message, {code: 'UNSUPPORTED_ENCODING', cause});
+    }
+    if (utf8Only && decoder.encoding !== 'utf-8') {
+        throw new FileSystemError('Unsupported text encoding: ' + decoder.encoding, {code: 'UNSUPPORTED_ENCODING'});
+    }
+    // 同一个解码器保留跨分块的多字节字符，文件头不重复读取。
+    const more = head.size < blob.size;
+    let content = decodeTextChunk(decoder, bytes, more);
+    if (looksLikeBinary(content)) throw new FileSystemError('Source contains binary data', {code: 'NOT_TEXT'});
+    if (more) content += decodeTextChunk(decoder, new Uint8Array(await blob.slice(head.size).arrayBuffer()));
+    return {content, bom, format: decoder.encoding.toUpperCase() + (bom ? ' BOM' : '')};
+}
+
 function toReadableStream(source) {
     if (source instanceof ReadableStream) return source;
     if (typeof source?.stream === 'function') {
@@ -263,6 +314,7 @@ const FileUtils = {
     textToBlob,
     getTextByteLength,
     blobToText,
+    readTextDocument,
     toReadableStream,
     streamToBlob,
     base64ToBytes,
@@ -284,6 +336,7 @@ export {
     blobToText,
     bytesToBase64,
     bytesToBase64Url,
+    readTextDocument,
     formatFileSize,
     getBase64DecodedSize,
     getFileExtension,

@@ -68,6 +68,32 @@ test('文件续读支持行内游标，返回实际行号并保留原请求的�
     expect((await call('read_file', {path: 'long.txt', cursor: long.next_cursor})).ok).toBe(false);
 });
 
+test('编辑器与 AI 按内容识别未知扩展名和无扩展名文本，跳过二进制文件', async ({page}) => {
+    const call = await openFileTools(page, {
+        'notes.custom': '匹配示例甲',
+        buildflags: '匹配示例乙',
+        'fake.txt': '匹配示例\0尾巴',
+        'bad.custom': Uint8Array.of(...Buffer.from('匹配示例'), 0xff),
+    });
+    const search = await call('search_text', {query: '匹配示例'});
+    expect(search.results.map(item => item.path).sort()).toEqual(['buildflags', 'notes.custom']);
+    expect(await call('read_file', {path: 'notes.custom'})).toMatchObject({ok: true, content: '匹配示例甲'});
+    expect(await call('read_file', {path: 'buildflags'})).toMatchObject({ok: true, content: '匹配示例乙'});
+    for (const path of ['fake.txt', 'bad.custom']) expect((await call('read_file', {path})).ok).toBe(false);
+
+    const activity = page.locator('.activity-bar');
+    await activity.getByTitle('搜索', {exact: true}).click();
+    const query = page.locator('.search-form input[type="search"]');
+    await query.fill('匹配示例');
+    await query.press('Enter');
+    await expect(page.locator('.search-result-file-header')).toHaveCount(2);
+    await page.locator('.search-result-file-header[title="notes.custom"]').click();
+    await expect(page.locator('.monaco-host:not(.diff-host) .view-lines')).toContainText('匹配示例甲');
+    await activity.getByTitle('资源管理器', {exact: true}).click();
+    await page.locator('.file-tree').getByTitle('fake.txt', {exact: true}).click();
+    await expect(page.locator('.unsupported-preview')).toContainText('fake.txt');
+});
+
 test('搜索报告完整的范围以及实际发生的命中数限制和读取失败', async ({page}) => {
     const call = await openFileTools(page, {'matches.txt': 'hit\nhit', 'stale.txt': 'other'});
     expect(await call('search_text', {path: 'matches.txt', query: 'absent'}))

@@ -374,10 +374,13 @@ test('复制多个文本文件到聊天框后可直接发送文件正文', async
         const clipboardData = new DataTransfer();
         clipboardData.items.add(new File(['第一份正文'], '1.txt', {type: 'text/plain'}));
         clipboardData.items.add(new File(['# 第二份正文'], '2.md'));
+        // 首个汉字跨过 4 KiB 文件头的边界。
+        clipboardData.items.add(new File(['x'.repeat(4095), '未知扩展名正文'], '3.custom', {type: 'application/octet-stream'}));
+        clipboardData.items.add(new File(['无扩展名正文'], 'buildflags'));
         element.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
     });
     const attachments = page.locator('.ai-attachment-chip');
-    await expect(attachments).toHaveCount(2);
+    await expect(attachments).toHaveCount(4);
     await expect(attachments.nth(0)).toHaveAttribute('title', '1.txt');
     await expect(attachments.nth(1)).toHaveAttribute('title', '2.md');
     await expect(prompt).toHaveValue('');
@@ -386,8 +389,28 @@ test('复制多个文本文件到聊天框后可直接发送文件正文', async
     const content = (await requests(page))[0].body.input.at(-1).content;
     expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('第一份正文')}));
     expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('# 第二份正文')}));
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('未知扩展名正文')}));
+    expect(content).toContainEqual(expect.objectContaining({type: 'input_text', text: expect.stringContaining('无扩展名正文')}));
     await complete(page, 0, {output: [assistantMessage('收到文件。')]});
     await expectIdle(page);
+});
+
+test('伪装成文本的二进制附件在发送前被拒绝', async ({page}) => {
+    await openAi(page);
+    await page.locator('.ai-attachment-input').setInputFiles({name: 'fake.txt', mimeType: 'text/plain', buffer: Buffer.from('正文\0尾巴')});
+    await expect(page.locator('.ai-attachment-chip')).toHaveCount(1);
+    await page.getByRole('button', {name: '发送', exact: true}).click();
+    await expect(page.locator('.editor-dialog-backdrop')).toContainText('仅支持文本文件和 PNG、JPEG、WebP 图片：fake.txt');
+    await expectRequestCount(page, 0);
+});
+
+test('未知扩展名附件仍受文本大小限制', async ({page}) => {
+    await openAi(page);
+    await page.locator('.ai-attachment-input').setInputFiles({
+        name: 'large.custom', mimeType: 'application/octet-stream', buffer: Buffer.alloc(2 * 1024 * 1024 + 1, 65),
+    });
+    await expect(page.locator('.editor-dialog-backdrop')).toContainText('文本附件不能超过');
+    await expect(page.locator('.ai-attachment-chip')).toHaveCount(0);
 });
 
 for (const readFails of [false, true]) {
@@ -398,8 +421,8 @@ test(`附件准备期间修改草稿并停止，迟到读取不能清除新草�
     await complete(page, 0, {output: [assistantMessage('会话 A 已建立。')]});
     await expectIdle(page);
     await page.evaluate(() => {
-        const original = File.prototype.text;
-        File.prototype.text = async function () {
+        const original = File.prototype.arrayBuffer;
+        File.prototype.arrayBuffer = async function () {
             if (this.name === 'delayed.txt') {
                 window.__attachmentReadStarted = true;
                 await new Promise((resolve, reject) => { window.__releaseAttachmentRead = resolve; window.__rejectAttachmentRead = reject; });

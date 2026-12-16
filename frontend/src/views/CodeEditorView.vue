@@ -438,7 +438,7 @@
           </div>
           <form class="ai-chat-form" @submit.prevent="sendAiPrompt">
             <textarea v-model="aiPrompt" :placeholder="tr('ai.placeholder')" rows="4" @keydown="handleAiPromptKeydown" @paste="handleAiPromptPaste"></textarea>
-            <input ref="aiAttachmentInput" class="ai-attachment-input" type="file" multiple accept="text/*,image/png,image/jpeg,image/webp,.json,.js,.jsx,.ts,.tsx,.vue,.css,.scss,.html,.md,.xml,.yaml,.yml,.java,.py,.go,.rs,.c,.h,.cpp,.hpp,.cs,.php,.rb,.sh,.sql" @change="handleAiAttachmentSelection" />
+            <input ref="aiAttachmentInput" class="ai-attachment-input" type="file" multiple @change="handleAiAttachmentSelection" />
             <div v-if="aiAttachments.length" class="ai-attachment-list">
               <span v-for="attachment in aiAttachments" :key="attachment.id" class="ai-attachment-chip" :title="attachment.name">
                 <span class="codicon" :class="attachment.kind === 'image' ? 'codicon-file-media' : 'codicon-file-code'" aria-hidden="true"></span>
@@ -818,7 +818,7 @@
         <div v-if="activeUnsupportedFile && !activeDiffPath && !activeSshTerminal" class="unsupported-preview" :aria-label="tr('unsupportedFile.aria')" @click="focusActivePreviewEditor">
           <span class="codicon codicon-warning" aria-hidden="true"></span>
           <h2>{{ tr('unsupportedFile.title') }}</h2>
-          <p>{{ tr('unsupportedFile.description') }}</p>
+          <p>{{ unsupportedFileDescription(activeUnsupportedFile) }}</p>
           <small>{{ activeUnsupportedFile.path }} · {{ FileUtils.formatFileSize(activeUnsupportedFile.size) }}{{ activeUnsupportedFile.mimeType ? ` · ${activeUnsupportedFile.mimeType}` : '' }}</small>
         </div>
         <div v-if="activeDiffUnsupportedFile && !activeSshTerminal" class="unsupported-preview diff-placeholder" :aria-label="tr('diff.aria')" @click="focusActivePreviewEditor">
@@ -1831,7 +1831,13 @@ watch(settings, () => {
 }, { deep: true });
 persistSettings();
 
-onMounted(async () => {
+let editorReady;
+onMounted(() => {
+  editorReady = initializeEditor();
+  return editorReady;
+});
+
+async function initializeEditor() {
   document.addEventListener("visibilitychange", updateEditorVisibility);
   updateEditorVisibility();
   document.documentElement.lang = getCurrentLocale();
@@ -1895,7 +1901,7 @@ onMounted(async () => {
   window.addEventListener("resize", scheduleActiveSshTerminalFit);
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("pagehide", handlePageHide);
-});
+}
 
 onBeforeUnmount(() => {
   document.removeEventListener("visibilitychange", updateEditorVisibility);
@@ -2107,7 +2113,7 @@ async function readPreviewResource(path) {
   const file = previewResourceNode(path);
   if (!file) return null;
   const workspace = captureWorkspace();
-  if (file.fileType === "text" || (!file.fileType && isReadableTextEntry(file))) {
+  if (file.fileType === "text" || (!file.fileType && isKnownTextEntry(file))) {
     const language = openFiles.get(path)?.language || getLanguageId(file.name);
     const content = file.model?.getValue() ?? await workspace.session.readText(path);
     assertCurrentWorkspace(workspace);
@@ -4127,7 +4133,7 @@ function closeGitTab(tab) {
 
 async function decodeGitText(blob) {
   try {
-    return await decodeTextDocument(blob, "utf-8");
+    return await FileUtils.readTextDocument(blob);
   } catch {
     throw new Error(tr("git.notText"));
   }
@@ -4548,6 +4554,7 @@ async function runGlobalSearch() {
   searchSearched.value = true;
   searchResults.value = [];
   try {
+    if (!editor.value) await editorReady;
     const fileNodes = collectFileNodes(tree.value, WORKSPACE_SEARCH_FILE_LIMIT);
     const groupedResults = [];
     let totalMatches = 0;
@@ -4572,24 +4579,27 @@ async function readWorkspaceTextForNode(node, token) {
   if (token?.isCancellationRequested || !node || node.kind !== "file") return null;
   const workspace = captureWorkspace();
   if (!isCurrentWorkspace(workspace) || isExternalWritePath(node.path, workspace.generation)) return null;
-  const openFileState = openFiles.get(node.path);
-  if (openFileState && !openFileState.deleted) {
-    if (!isTextFileState(openFileState)) return null;
-    try {
-      assertOpenFileMemoryRead(openFileState);
-      return openFileState.model.getValue();
-    } catch {
-      return null;
-    }
-  }
-  if (FileUtils.isImageFileName(node.name) || !isReadableTextEntry(node)) return null;
   try {
-    const content = await workspace.session.readText(node.path);
+    const content = await readSearchText(workspace, node);
     if (token?.isCancellationRequested || !isCurrentWorkspace(workspace) || isExternalWritePath(node.path, workspace.generation)) return null;
     return content;
   } catch {
     return null;
   }
+}
+
+// 搜索只读取当前正文，避免为每个扫描到的文件创建并保留 Monaco 模型。
+async function readSearchText(workspace, node) {
+  const file = openFiles.get(node.path);
+  if (file) {
+    if (file.deleted || file.fileType === "image") return null;
+    if (file.textReadError) throw file.textReadError;
+    if (!isTextFileState(file)) return null;
+    assertOpenFileMemoryRead(file);
+    return file.model.getValue();
+  }
+  if (isImageEntry(node)) return null;
+  return (await readWorkspaceDocument(workspace, node)).content;
 }
 
 function findPlainTextMatches(content, query, matchCase, limit) {
@@ -4895,6 +4905,9 @@ async function readDirectory(basePath, state = { count: 0 }, sourceFileSystem = 
 async function openFile(node) {
   const workspace = captureWorkspace();
   try {
+    // 文件树可能先于 Monaco 就绪。
+    if (!editor.value) await editorReady;
+    if (!isCurrentWorkspace(workspace)) return null;
     const file = await ensureAnyFileState(node.path, { closed: false, workspace, node });
     if (!isCurrentWorkspace(workspace)) return null;
     file.closed = false;
@@ -4975,8 +4988,8 @@ async function stageBinaryFileBlob(file, blob, options = {}) {
   updateDirtyState(file);
 }
 
-function createUnsupportedFileState(node, options = {}) {
-  const fileState = { name: node.name, path: node.path, fileType: "unsupported", size: node.size, mimeType: node.mimeType, dirty: false, closed: options.closed ?? true, language: "plaintext", monacoLanguage: "plaintext", isNew: false, persisted: true, deleted: false, version: node.version };
+function createUnsupportedFileState(node, options, textReadError) {
+  const fileState = { name: node.name, path: node.path, fileType: "unsupported", textReadError, size: node.size, mimeType: node.mimeType, dirty: false, closed: options.closed ?? true, language: "plaintext", monacoLanguage: "plaintext", isNew: false, persisted: true, deleted: false, version: node.version };
   fileState.model = getOrCreatePreviewModel(getReadonlyPreviewContent(fileState), node.path);
   openFiles.set(node.path, fileState);
   touchDirtyState();
@@ -4992,12 +5005,17 @@ function createBinaryFileState(node, blob, options = {}) {
   return fileState;
 }
 
+function unsupportedFileDescription(file) {
+  if (file.textReadError?.code === FileTooLargeError.code) return formatFileOperationError(file.textReadError);
+  return tr(file.textReadError?.code === "UNSUPPORTED_ENCODING" ? "unsupportedFile.encoding" : "unsupportedFile.description");
+}
+
 function getReadonlyPreviewContent(file) {
   const title = file.fileType === "image" ? tr("imagePreview.type") : tr("unsupportedFile.title");
   return [
     title,
     "",
-    file.fileType === "image" ? tr("imagePreview.aria") : tr("unsupportedFile.description"),
+    file.fileType === "image" ? tr("imagePreview.aria") : unsupportedFileDescription(file),
     "",
     `Path: ${file.path}`,
     `Size: ${FileUtils.formatFileSize(file.size)}`,
@@ -5169,7 +5187,12 @@ async function saveFile(file, options = {}) {
   if (getActiveBlobFile(file)) {
     file.savedBlob = committedChange?.dataType === "blob" ? committedChange.value : getActiveBlobFile(file);
   } else {
-    file.savedValue = committedChange?.dataType === "text" ? committedChange.value : file.model.getValue();
+    if (committedChange?.dataType === "text") {
+      file.bom = committedChange.value.startsWith("\uFEFF");
+      file.savedValue = file.bom ? committedChange.value.slice(1) : committedChange.value;
+    } else {
+      file.savedValue = file.model.getValue();
+    }
     if (!hasPendingChange) {
       file.lastLegalValue = file.savedValue;
       file.lastStagedValue = file.savedValue;
@@ -5207,7 +5230,7 @@ async function refreshConflictedFileBase(file) {
     activeSession.policy.assertMemoryRead(file.path, blob.size);
     baseEntry = opened;
     latestValue = isTextFileState(file)
-      ? await FileUtils.blobToText(blob)
+      ? await FileUtils.readTextDocument(blob, { utf8Only: true })
       : blob;
   } catch (error) {
     if (error?.code !== "FILE_NOT_FOUND") throw error;
@@ -5231,8 +5254,9 @@ async function refreshConflictedFileBase(file) {
     file.persisted = true;
     file.version = refreshedChange?.baseVersion ?? baseEntry?.version ?? file.version;
     if (isTextFileState(file)) {
-      file.savedValue = latestValue;
-      file.originalModel?.setValue(latestValue);
+      file.savedValue = latestValue.content;
+      file.bom = Boolean(latestValue.bom);
+      file.originalModel?.setValue(latestValue.content);
     } else if (getActiveBlobFile(file)) {
       file.savedBlob = markRaw(latestValue);
     }
@@ -5266,6 +5290,12 @@ function updateDirtyState(file, { notifyPreview = true } = {}) {
   touchDirtyState();
 }
 
+function stageEditorText(file, value) {
+  return queueFileStage(file, (session) => !file.isNew && value === file.savedValue
+    ? session.revert(file.path)
+    : session.stageText(file.path, file.bom ? "\uFEFF" + value : value, { mimeType: file.mimeType || getMimeType(file.path, "text/plain;charset=utf-8") }));
+}
+
 function attachTextModelListener(file) {
   file.modelContentDisposable = file.model.onDidChangeContent(() => {
     if (file.suppressStage || file.deleted) return;
@@ -5283,9 +5313,7 @@ function attachTextModelListener(file) {
       return;
     }
     file.lastLegalValue = value;
-    const stage = queueFileStage(file, (session) => !file.isNew && value === file.savedValue
-      ? session.revert(file.path)
-      : session.stageText(file.path, value, { mimeType: file.mimeType || getMimeType(file.path, "text/plain;charset=utf-8") }));
+    const stage = stageEditorText(file, value);
     stage.catch(() => {
       if (file.model.getValue() !== value) return;
       file.lastLegalValue = file.lastStagedValue ?? file.savedValue;
@@ -5425,9 +5453,7 @@ async function awaitLatestStage(file) {
 async function replaceTextFileContent(file, value) {
   const text = String(value ?? "");
   fileSession.value.fileSystem.policy.assertMemoryWrite(file.path, fileSession.value.fileSystem.policy.getTextSize(text));
-  await queueFileStage(file, (session) => !file.isNew && text === file.savedValue
-    ? session.revert(file.path)
-    : session.stageText(file.path, text, { mimeType: file.mimeType || getMimeType(file.path, "text/plain;charset=utf-8") }));
+  await stageEditorText(file, text);
   file.suppressStage = true;
   try {
     file.model.setValue(text);
@@ -6953,8 +6979,7 @@ async function addAiAttachments(files) {
 function createAiAttachment(file) {
   const mimeType = String(file.type || getMimeType(file.name, "")).split(";", 1)[0].toLowerCase();
   const image = AI_ATTACHMENT_IMAGE_TYPES.has(mimeType);
-  const text = FileUtils.isTextFile(file);
-  if (!image && !text) throw new Error(tr("ai.error.unsupportedAttachment", { name: file.name }));
+  if (!image && FileUtils.isImageFile(file)) throw new Error(tr("ai.error.unsupportedAttachment", { name: file.name }));
   const maxSize = image ? AI_IMAGE_MAX_FILE_SIZE : AI_TEXT_ATTACHMENT_MAX_FILE_SIZE;
   if (file.size > maxSize) {
     const key = image ? "ai.error.imageAttachmentTooLarge" : "ai.error.textAttachmentTooLarge";
@@ -6991,9 +7016,12 @@ async function prepareAiAttachments(attachments) {
         const dataUrl = FileUtils.normalizeImageDataUrl(await FileUtils.readFileAsDataUrl(attachment.file), attachment.mimeType);
         return { ...attachment, dataUrl, file: undefined };
       }
-      return { ...attachment, text: await attachment.file.text(), file: undefined };
-    } catch {
-      throw new Error(tr("ai.error.readAttachment", { name: attachment.name }));
+      // 发送时一次读取并校验内容，草稿只保留文件引用。
+      const { content } = await FileUtils.readTextDocument(attachment.file);
+      return { ...attachment, text: content, file: undefined };
+    } catch (error) {
+      const key = isTextReadError(error) ? "ai.error.unsupportedAttachment" : "ai.error.readAttachment";
+      throw new Error(tr(key, { name: attachment.name }));
     }
   }));
 }
@@ -7649,8 +7677,8 @@ async function readRootAgentsMdFromDisk(workspace = captureWorkspace()) {
   if (!workspace.session) return "";
   try {
     const entry = await workspace.session.stat(AI_AGENTS_FILE_NAME);
-    if (!isReadableTextEntry(entry)) return "";
-    return await workspace.session.readText(AI_AGENTS_FILE_NAME);
+    if (entry.kind !== "file") return "";
+    return (await readWorkspaceDocument(workspace, entry)).content;
   } catch (error) {
     if (error?.code === "FILE_NOT_FOUND") return "";
     console.warn(`Failed to load ${AI_AGENTS_FILE_NAME}:`, error);
@@ -8777,20 +8805,20 @@ function isImageEntry(entry) {
   return FileUtils.isImageFile({ name: entry?.name, type: entry?.mimeType || entry?.type || "" });
 }
 
-function isTextEntry(entry) {
-  if (!entry || entry.kind === "directory" || isImageEntry(entry)) return false;
-  return FileUtils.isTextFile({ name: entry.name, type: entry.mimeType || entry.type || "" });
+// 预览资源和脚本输出仍需按元数据决定传输格式，不能把任意字节转为字符串。
+function isKnownTextEntry(entry) {
+  return entry?.kind === "file" && FileUtils.isTextFile({ name: entry.name, type: entry.mimeType || entry.type || "" })
+    && (!Number.isFinite(entry.size) || entry.size <= fileSession.value.fileSystem.policy.maxMemoryReadBytes);
 }
 
-function isReadableTextEntry(entry) {
-  return isTextEntry(entry) && (!Number.isFinite(entry.size) || entry.size <= fileSession.value.fileSystem.policy.maxMemoryReadBytes);
+function isTextReadError(error) {
+  return error?.code === "NOT_TEXT" || error?.code === "UNSUPPORTED_ENCODING";
 }
 
-function assertReadableTextEntry(entry) {
-  if (!isTextEntry(entry)) {
-    throw new Error(`File is not readable text: ${entry?.path || entry?.name || ""}`);
-  }
-  fileSession.value.fileSystem.policy.assertMemoryRead(entry.path || entry.name, entry.size);
+async function readWorkspaceDocument(workspace, node, options) {
+  workspace.session.fileSystem.policy.assertMemoryRead(node.path, node.size);
+  // 编辑器只按 UTF-8 写回，避免修改文件时无意转换编码。
+  return FileUtils.readTextDocument(await workspace.session.readBlob(node.path, options), { utf8Only: true });
 }
 
 function assertOpenFileMemoryRead(file) {
@@ -8881,8 +8909,8 @@ async function ensureFileState(path, options = {}) {
       }
       throw new Error(`File not found: ${normalized}`);
     }
-    assertReadableTextEntry(node);
-    const content = await workspace.session.readText(normalized, { adoptBase: true });
+    if (isImageEntry(node)) throw new Error(`File is not readable text: ${normalized}`);
+    const { content, bom } = await readWorkspaceDocument(workspace, node, { adoptBase: true });
     assertCurrentWorkspace(workspace);
     if (isExternalWritePath(normalized, workspace.generation)) throw new Error(`File operation is already in progress: ${normalized}`);
     const concurrent = openFiles.get(normalized);
@@ -8895,7 +8923,7 @@ async function ensureFileState(path, options = {}) {
     const monacoLanguage = getMonacoLanguageId(language);
     const model = getOrCreateWorkspaceModel(content, monacoLanguage, node.path, true);
     workspaceModelPaths.delete(node.path);
-    const fileState = { name: node.name, path: node.path, fileType: "text", model, originalModel: null, savedValue: content, lastLegalValue: content, lastStagedValue: content, dirty: false, closed: options.closed ?? true, language, monacoLanguage, isNew: false, persisted: true, deleted: false, size: node.size, mimeType: node.mimeType || getMimeType(node.path), version: node.version };
+    const fileState = { name: node.name, path: node.path, fileType: "text", bom: Boolean(bom), model, originalModel: null, savedValue: content, lastLegalValue: content, lastStagedValue: content, dirty: false, closed: options.closed ?? true, language, monacoLanguage, isNew: false, persisted: true, deleted: false, size: node.size, mimeType: node.mimeType || getMimeType(node.path), version: node.version };
     attachTextModelListener(fileState);
     openFiles.set(node.path, fileState);
     touchDirtyState();
@@ -8931,11 +8959,14 @@ async function ensureAnyFileState(path, options = {}) {
       return openFiles.get(normalized) || createImageFileState(node, blob, options);
     });
   }
-  if (!isReadableTextEntry(node)) {
+  try {
+    return await ensureFileState(normalized, {...options, workspace, node});
+  } catch (error) {
+    if (!isTextReadError(error) && error.code !== FileTooLargeError.code) throw error;
     assertCurrentWorkspace(workspace);
-    return createUnsupportedFileState(node, options);
+    if (isExternalWritePath(normalized, workspace.generation)) throw error;
+    return openFiles.get(normalized) || createUnsupportedFileState(node, options, error);
   }
-  return ensureFileState(normalized, {...options, workspace});
 }
 
 async function createVirtualFileState(path, options = {}) {
@@ -9026,7 +9057,7 @@ async function aiToolLoadDocuments({sources, encoding = "utf-8"}, session, signa
         if (!workspace.session) throw new Error("No workspace loaded");
         blob = await readWorkspaceInputBlob(source, "effective", workspace);
       }
-      const { content } = await decodeTextDocument(blob, encoding);
+      const { content } = await FileUtils.readTextDocument(blob, {fallbackEncoding: encoding});
       documents.push({source, content});
     } catch (error) {
       throwIfAiAborted(signal);
@@ -9041,19 +9072,6 @@ async function aiToolLoadDocuments({sources, encoding = "utf-8"}, session, signa
   session.loadedDocuments = Array.from(snapshots.values());
   if (documents.length) markAiSessionChanged(session);
   return {ok: documents.length > 0, summary: tr("ai.summary.loadedDocuments", {count: documents.length, failed: errors.length}), documents, errors};
-}
-
-async function decodeTextDocument(blob, fallbackEncoding) {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  const encoding = blob.type.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1] || fallbackEncoding;
-  let bom;
-  if (bytes[0] === 0xff && bytes[1] === 0xfe) bom = "utf-16le";
-  else if (bytes[0] === 0xfe && bytes[1] === 0xff) bom = "utf-16be";
-  else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) bom = "utf-8";
-  const decoder = new TextDecoder(bom || encoding, {fatal: true});
-  const content = decoder.decode(bytes);
-  if (content.includes("\0")) throw new Error("Source contains binary data");
-  return { content, format: decoder.encoding.toUpperCase() + (bom ? " BOM" : "") };
 }
 
 async function readAiFilePage(path, options, workspace = captureWorkspace()) {
@@ -9289,7 +9307,7 @@ async function stageBinaryFile({ path, blob, session, signal, workspace = captur
   if (!file) {
     const node = findNodeByPath(tree.value, path);
     if (node) {
-      if (node.kind !== "file" || isReadableTextEntry(node) || isImageEntry(node)) throw new Error(`Output file type does not match binary content: ${path}`);
+      if (node.kind !== "file" || isKnownTextEntry(node) || isImageEntry(node)) throw new Error(`Output file type does not match binary content: ${path}`);
       const diskFile = await trackFileLoad(workspace, path, () => workspace.session.readBlob(path, { view: "base" }));
       throwIfAiAborted(signal);
       assertCurrentWorkspace(workspace);
@@ -9423,28 +9441,38 @@ async function aiToolSearchText({ query, path = "", max_results: maxResults = 30
     nodes.pop();
     reasons.push("node_limit");
   }
-  const fileNodes = nodes.filter((node) => node.kind === "file" && (isTextFileState(openFiles.get(node.path)) || isTextEntry(node)));
+  const fileNodes = nodes.filter((node) => node.kind === "file" && !isImageEntry(node));
   const limit = Math.max(1, Math.min(Math.floor(Number(maxResults)) || 30, 100));
   const results = [];
   let scanned = 0, skipped = 0;
   search: for (const [index, node] of fileNodes.entries()) {
-    let file;
+    let text;
     try {
-      file = await ensureFileState(node.path, { node, workspace, closed: true });
-    } catch {
+      if (isExternalWritePath(node.path, workspace.generation)) {
+        skipped++;
+        continue;
+      }
+      text = await readSearchText(workspace, node);
       assertCurrentWorkspace(workspace);
+      if (text === null) continue;
+    } catch (error) {
+      assertCurrentWorkspace(workspace);
+      if (error.code === "NOT_TEXT") continue;
       skipped++;
       continue;
     }
     scanned++;
-    const lineCount = file.model.getLineCount();
-    for (let line = 1; line <= lineCount; line++) {
-      const content = file.model.getLineContent(line);
+    if (!text.includes(query)) continue;
+    // 按行扫描，达到结果上限即可结束，无需为整个大文件分配行数组。
+    let line = 0;
+    for (const match of text.matchAll(/[^\r\n]*(?:\r\n?|\n|$)/g)) {
+      line++;
+      const content = match[0];
       if (!content.includes(query)) continue;
       const clipped = clipAiToolText(content.trim(), AI_TOOL_SEARCH_LINE_MAX_CHARS);
-      results.push({ path: file.path, line, ...clipped });
+      results.push({ path: node.path, line, ...clipped });
       if (results.length === limit) {
-        if (line < lineCount || index + 1 < fileNodes.length) reasons.push("max_results");
+        if (match.index + content.length < text.length || index + 1 < fileNodes.length) reasons.push("max_results");
         break search;
       }
     }
@@ -10055,9 +10083,9 @@ function validateAiJavaScriptOutputs(workerOutputs, outputFiles, outputDirectori
     if (conflict === "FILE_ALREADY_EXISTS") throw createAiJavaScriptError(conflict, `Output file already exists: ${path}`, { phase: "output", path });
     const textOutput = isAiJavaScriptTextOutput(path, type, mimeType);
     if (existing.exists && textOutput && existing.file && !isTextFileState(existing.file)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is not text: ${path}`, { phase: "output", path });
-    if (existing.exists && textOutput && !existing.file && existing.node && !isReadableTextEntry(existing.node)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is not text: ${path}`, { phase: "output", path });
+    if (existing.exists && textOutput && !existing.file && existing.node && !isKnownTextEntry(existing.node)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is not text: ${path}`, { phase: "output", path });
     if (existing.exists && !textOutput && existing.file && isTextFileState(existing.file)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is text: ${path}`, { phase: "output", path });
-    if (existing.exists && !textOutput && !existing.file && existing.node && isReadableTextEntry(existing.node)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is text: ${path}`, { phase: "output", path });
+    if (existing.exists && !textOutput && !existing.file && existing.node && isKnownTextEntry(existing.node)) throw createAiJavaScriptError("OUTPUT_TYPE_CONFLICT", `Existing output file is text: ${path}`, { phase: "output", path });
     if (existing.exists && type === "bytes" && !textOutput) {
       const existingIsImage = existing.file?.fileType === "image" || (!existing.file && isImageEntry(existing.node));
       const outputIsImage = FileUtils.isImageFile({ name: path, type: mimeType });

@@ -5,6 +5,7 @@ test.beforeEach(async ({page}) => {
     await expect(page.locator('.monaco-host .monaco-editor').first()).toBeAttached();
     await seedOpfs(page, {
         'alpha.txt': 'alpha',
+        'notes.custom': '\uFEFF示例',
         'archive/placeholder.txt': '',
         'docs/nested.txt': 'nested',
         'move-source.txt': 'move source',
@@ -12,6 +13,19 @@ test.beforeEach(async ({page}) => {
     });
     await page.getByRole('button', {name: '打开浏览器文件夹'}).click();
     await expect(treeRow(page, 'alpha.txt')).toBeVisible();
+});
+
+test('未知扩展名文本可直接编辑并保留 UTF-8 BOM', async ({page}) => {
+    await treeRow(page, 'notes.custom').click();
+    await expect(page.locator('.monaco-host.visible .view-lines')).toContainText('示例');
+    await page.evaluate(() => window.monaco.editor.getModels().find(model => model.uri.path.endsWith('/notes.custom')).setValue('修改'));
+    await page.locator('#save-file').click();
+    await expect(page.locator('#save-file')).toBeDisabled();
+    const bytes = await page.evaluate(async () => {
+        const file = await (await (await navigator.storage.getDirectory()).getFileHandle('notes.custom')).getFile();
+        return Array.from(new Uint8Array(await file.arrayBuffer()));
+    });
+    expect(bytes).toEqual([...Buffer.from('\uFEFF修改')]);
 });
 
 test('连续编辑只更新文件和父目录的未保存标记，不重复排序文件树', async ({page}) => {

@@ -1,3 +1,5 @@
+import { t } from '../i18n/index.js';
+
 const MARKDOWN_STYLE = `
 .markdown-rendered { color: inherit; font: inherit; line-height: 1.55; overflow-wrap: anywhere; word-break: normal; }
 .markdown-rendered > * { margin: 0 0 0.75em; }
@@ -26,6 +28,14 @@ const MARKDOWN_STYLE = `
 .markdown-rendered li + li { margin-top: 0.25em; }
 .markdown-rendered blockquote { margin: 0 0 0.75em; padding: 0 0 0 0.85em; border-left: 0.25em solid var(--border, #d0d7de); color: var(--muted, #57606a); }
 .markdown-rendered pre { margin: 0 0 0.75em; overflow: auto; padding: 0.85em; border: 1px solid var(--border, #d0d7de); border-radius: 6px; background: var(--editor, #f6f8fa); color: inherit; line-height: 1.45; }
+.markdown-rendered .markdown-code-block { border: 1px solid var(--border, #d0d7de); border-radius: 6px; background: var(--editor, #f6f8fa); }
+.markdown-rendered .markdown-code-block > pre { margin: 0; padding: 2px 9px 9px; border: 0; }
+.markdown-rendered .markdown-code-toolbar { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 1px 2px 0 9px; border-radius: 5px 5px 0 0; background: var(--editor, #f6f8fa); color: var(--muted, #57606a); font-size: 11px; user-select: none; }
+.markdown-rendered .markdown-code-toolbar > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.markdown-rendered button[data-copy-code] { display: grid; place-items: center; flex: none; width: 24px; height: 22px; padding: 0; color: inherit; background: transparent; border: 1px solid transparent; cursor: pointer; }
+.markdown-rendered button[data-copy-code].copied svg { display: none; }
+.markdown-rendered button[data-copy-code].copied::after { content: "✓"; font-size: 14px; }
+@media (hover: none) { .markdown-rendered button[data-copy-code] { width: 30px; height: 28px; } }
 .markdown-rendered code { font-family: Consolas, 'Courier New', monospace; font-size: 0.92em; }
 .markdown-rendered :not(pre) > code { padding: 0.15em 0.35em; border-radius: 4px; background: var(--input, rgba(175, 184, 193, 0.2)); }
 .markdown-rendered a { color: var(--accent-strong, #0969da); text-decoration: underline; text-underline-offset: 0.15em; }
@@ -42,13 +52,14 @@ const MARKDOWN_STYLE = `
 const BLACKLISTED_HTML_TAGS = new Set(['script', 'style', 'iframe', 'frame', 'frameset', 'object', 'embed', 'link', 'meta', 'base']);
 const URL_HTML_ATTRIBUTES = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'poster', 'cite', 'background']);
 
-function renderMarkdown(content, { includeStyle = true } = {}) {
+// 启用复制时只渲染工具栏，由调用方通过 [data-copy-code] 处理点击。
+function renderMarkdown(content, { includeStyle = true, enableCodeCopy = false } = {}) {
     // 独立预览默认携带样式，聊天列表由外层统一加载。
     const style = includeStyle ? `<style data-markdown-renderer>${MARKDOWN_STYLE}</style>` : '';
-    return `${style}<div class="markdown-rendered">${renderMarkdownContent(content)}</div>`;
+    return `${style}<div class="markdown-rendered">${renderMarkdownContent(content, enableCodeCopy)}</div>`;
 }
 
-function renderMarkdownContent(content) {
+function renderMarkdownContent(content, enableCodeCopy) {
     const lines = String(content || '').replace(/\r\n?/g, '\n').split('\n');
     const html = [];
     let index = 0;
@@ -72,7 +83,8 @@ function renderMarkdownContent(content) {
             }
             if (index < lines.length) index++;
             const className = language ? ` class="language-${escapeAttribute(language.replace(/[^\w-]/g, ''))}"` : '';
-            html.push(`<pre><code${className}>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+            const block = `<pre><code${className}>${escapeHtml(codeLines.join('\n'))}</code></pre>`;
+            html.push(enableCodeCopy ? renderCodeToolbar(block, language) : block);
             continue;
         }
 
@@ -102,7 +114,7 @@ function renderMarkdownContent(content) {
                 quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ''));
                 index++;
             }
-            html.push(`<blockquote>${renderMarkdownContent(quoteLines.join('\n'))}</blockquote>`);
+            html.push(`<blockquote>${renderMarkdownContent(quoteLines.join('\n'), enableCodeCopy)}</blockquote>`);
             continue;
         }
 
@@ -127,6 +139,17 @@ function renderMarkdownContent(content) {
     }
 
     return html.join('');
+}
+
+function renderCodeToolbar(block, language) {
+    return `<div class="markdown-code-block"><div class="markdown-code-toolbar">
+        <span>${escapeHtml(language)}</span>
+        <button type="button" data-copy-code aria-label="${escapeAttribute(t('common.copy'))}">
+            <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor">
+                <rect x="5" y="4" width="9" height="11" rx="2"/><path d="M3 12a2 2 0 0 1-1-2V3a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2"/>
+            </svg>
+        </button>
+    </div>${block}</div>`;
 }
 
 function isMarkdownBlockStart(lines, index) {

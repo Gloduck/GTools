@@ -401,7 +401,7 @@
               <template v-else>
                 <strong>{{ tr(`ai.role.${message.role}`) }}</strong>
                 <div v-if="message.role === 'user'" class="ai-message-content ai-message-plain">{{ message.content }}</div>
-                <div v-else class="ai-message-content" v-html="renderAiMarkdown(message)"></div>
+                <div v-else class="ai-message-content" @click="copyAiCode" v-html="renderAiMarkdown(message)"></div>
               </template>
               <div v-if="message.sources?.length" class="ai-message-sources">
                 <strong>{{ tr('ai.webSearch.sources') }}</strong>
@@ -1206,6 +1206,7 @@ import {
   normalizeFilePath,
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
+import { CommonUtils } from "@/shared/common-utils.js";
 import { createPreviewSession, splitPreviewPath, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
 import { sandboxProviders } from "@/shared/preview/sandbox.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
@@ -6890,11 +6891,36 @@ function removeAiTouchedPath(path) {
 
 function renderAiMarkdown(message) {
   const { content } = message;
+  const locale = getCurrentLocale();
   const cached = aiMarkdownCache.get(message);
-  if (cached && cached.content === content) return cached.html;
-  const html = MarkdownUtils.renderMarkdown(content, { includeStyle: false });
-  aiMarkdownCache.set(message, { content, html });
+  if (cached && cached.content === content && cached.locale === locale) return cached.html;
+  const html = MarkdownUtils.renderMarkdown(content, {
+    includeStyle: false,
+    enableCodeCopy: message.role === "assistant",
+  });
+  aiMarkdownCache.set(message, { content, locale, html });
   return html;
+}
+
+async function copyAiCode(event) {
+  const button = event.target.closest("button[data-copy-code]");
+  const code = button?.closest(".markdown-code-block")?.querySelector("pre > code");
+  if (!code) return;
+  try {
+    await CommonUtils.copyToClipboard(code.textContent);
+  } catch {
+    window.getSelection()?.selectAllChildren(code);
+    setStatus(tr("ai.copyCodeFailed"));
+    return;
+  }
+  if (button.classList.contains("copied")) return;
+  const label = button.ariaLabel;
+  button.classList.add("copied");
+  button.ariaLabel = tr("ai.codeCopied");
+  setTimeout(() => {
+    button.classList.remove("copied");
+    button.ariaLabel = label;
+  }, 1000);
 }
 
 async function handleAiMessagesScroll() {

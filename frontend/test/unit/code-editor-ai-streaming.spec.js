@@ -740,6 +740,53 @@ test('长会话初始显示 50 条，到顶追加 30 条并保持阅读位置，
     await expect(tool.locator('.ai-tool-details')).toHaveCount(0);
 });
 
+test('AI 回复按代码块复制，保留缩进、空行和 HTML 特殊字符', async ({page}) => {
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    await openAi(page);
+    await sendPrompt(page, '请给出两段代码');
+    await expectRequestCount(page, 1);
+    const code = '  <div title="a & b">中文</div>\n\n\t<!-- 示例 -->  ';
+    const first = ['行内 `example`', '```html', code, '```'].join('\n');
+    await emit(page, 0, textDelta(first));
+    const answer = page.locator('.ai-message-assistant').last();
+    const blocks = answer.locator('.markdown-code-block');
+    await expect(blocks).toHaveCount(1);
+    await complete(page, 0, {output: [assistantMessage(first + '\n\n```\necho hello\n```')]});
+    await expectIdle(page);
+    await expect(blocks).toHaveCount(2);
+    const button = blocks.first().getByRole('button');
+    await expect(button).toHaveAccessibleName('复制');
+    await expect(button).toHaveText('');
+    await expect(button).not.toHaveAttribute('title');
+    await expect(blocks.first().locator('.markdown-code-toolbar > span')).toHaveText('html');
+    await button.locator('svg').click();
+    await expect(button).toHaveAccessibleName('已复制');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(code);
+    await blocks.last().getByRole('button', {name: '复制'}).press('Enter');
+    await expect(blocks.last().getByRole('button')).toHaveAccessibleName('已复制');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('echo hello');
+    await expect(button).toHaveAccessibleName('复制');
+});
+
+test('窄屏点击复制被拒绝时选中该段代码，普通 Markdown 预览不显示复制按钮', async ({page}) => {
+    await page.setViewportSize({width: 360, height: 740});
+    await openAi(page);
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {value: undefined}));
+    await sendPrompt(page, '给一个命令');
+    await expectRequestCount(page, 1);
+    const text = '> ```c++\n> int x = 1;\n> ```';
+    await complete(page, 0, {output: [assistantMessage(text)]});
+    await expectIdle(page);
+    await expect(page.locator('.markdown-code-toolbar > span')).toHaveText('c++');
+    await page.locator('.markdown-code-block').getByRole('button', {name: '复制'}).click();
+    expect(await page.evaluate(() => window.getSelection().toString())).toBe('int x = 1;');
+    const preview = await page.evaluate(async text => {
+        const {MarkdownUtils} = await import('/src/shared/markdown-utils.js');
+        return MarkdownUtils.renderMarkdown(text);
+    }, text);
+    expect(preview).not.toContain('<button');
+});
+
 test('聊天 Markdown 共用一份样式，旧消息不重复解析，流式分片每 50 毫秒合并并在结束时刷新', async ({page}) => {
     await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
     await openAi(page);

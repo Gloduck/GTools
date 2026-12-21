@@ -325,6 +325,10 @@
               <span class="codicon codicon-device-desktop" aria-hidden="true"></span>
               <span class="local-status-dot" aria-hidden="true"></span>
             </button>
+            <button type="button" class="icon-button browser-status-button" :class="'browser-status-' + browserConnectionStatus" :title="tr('settings.browserHelper') + ' · ' + browserStatusText" :aria-label="tr('settings.browserHelper')" :aria-description="browserStatusText" :aria-expanded="browserDialog.visible" aria-haspopup="dialog" @click="openBrowserDialog">
+              <span class="codicon codicon-globe" aria-hidden="true"></span>
+              <span class="browser-status-dot" aria-hidden="true"></span>
+            </button>
             <button class="icon-button" :title="tr('ai.switchSession')" :aria-label="tr('ai.switchSession')" @click.stop="openAiHistory">
               <span class="codicon codicon-history" aria-hidden="true"></span>
             </button>
@@ -383,6 +387,10 @@
                   <span class="codicon" :class="message.tool.pending ? 'codicon-loading codicon-modifier-spin' : (message.tool.cancelled ? 'codicon-circle-slash' : (message.expanded ? 'codicon-chevron-down' : 'codicon-chevron-right'))" aria-hidden="true"></span>
                 </button>
                 <div class="ai-message-content" v-html="renderAiMarkdown(message)"></div>
+                <button v-if="browserConnection && message.tool.name === 'browser_open' && message.tool.result?.ok && message.tool.result.tab_id"
+                        type="button" class="ai-browser-open" @click="viewBrowserTab(message.tool.result.tab_id)">
+                  <span class="codicon codicon-globe" aria-hidden="true"></span>{{ tr('ai.viewWebPage') }}
+                </button>
                 <button v-if="message.imagePreview" type="button" class="ai-image-result" :title="message.imagePreview.path" @click="openFileByPath(message.imagePreview.path)">
                   <img :src="message.imagePreview.objectUrl" :alt="message.imagePreview.path" />
                   <span>{{ message.imagePreview.path }}</span>
@@ -688,6 +696,9 @@
             </small>
             <small class="setting-hint">{{ tr('settings.aiHint') }}</small>
           </section>
+          <button type="button" class="setting-action-button browser-settings-button" aria-haspopup="dialog" :aria-expanded="browserDialog.visible" @click="openBrowserDialog">
+            <span class="codicon codicon-globe" aria-hidden="true"></span>{{ tr('settings.browserHelper') }}
+          </button>
           <section class="setting-row keybinding-card">
             <div class="setting-title-row">
               <span>{{ tr('settings.backend') }}</span>
@@ -992,14 +1003,58 @@
       </form>
     </div>
 
+    <div v-if="browserDialog.visible" class="editor-dialog-backdrop" role="presentation" @click.self="closeBrowserDialog">
+      <section ref="browserDialogElement" class="editor-dialog connection-dialog browser-assistant-dialog" role="dialog" aria-modal="true" aria-labelledby="browser-assistant-title" tabindex="-1" @keydown.esc.prevent.stop="closeBrowserDialog" @keydown.tab="trapConnectionDialogFocus">
+        <div class="editor-dialog-header">
+          <span class="codicon codicon-globe" aria-hidden="true"></span>
+          <h2 id="browser-assistant-title">{{ tr('settings.browserHelper') }}</h2>
+          <button type="button" class="icon-button" :aria-label="tr('action.close')" @click="closeBrowserDialog">×</button>
+        </div>
+        <div class="connection-content">
+          <div class="setting-title-row">
+            <span role="status">{{ browserStatusText }}</span>
+            <button type="button" @click="browserConnection || browserConnecting ? disconnectExtension() : connectBrowserExtension()">
+              {{ tr(browserConnection ? 'settings.browserDisconnect' : browserConnecting ? 'dialog.cancel' : 'settings.browserConnectAction') }}
+            </button>
+          </div>
+          <p>{{ tr('settings.browserAccess') }}</p>
+          <p v-if="browserDialog.error" role="alert" class="local-warning">{{ browserDialog.error }}</p>
+          <template v-if="!browserConnection && browserExtensionUrl">
+            <p>{{ tr('settings.browserConnect') }}</p>
+            <a class="setting-action-button browser-extension-download" :href="browserExtensionUrl" download>
+              <span class="codicon codicon-cloud-download" aria-hidden="true"></span>{{ tr('settings.browserDownload') }}
+            </a>
+            <p class="setting-hint">{{ tr('settings.browserInstall') }}</p>
+          </template>
+          <template v-else-if="browserConnection">
+            <p v-if="browserExtensionUrl" class="setting-hint">{{ tr('settings.browserConnectedHint') }}</p>
+            <div class="setting-title-row">
+              <h3 id="browser-tabs-heading">{{ tr('settings.browserTabs', { count: browserDialog.tabs.length }) }}</h3>
+              <button type="button" :disabled="browserDialog.loading" @click="refreshBrowserTabs">{{ tr('settings.browserRefresh') }}</button>
+            </div>
+            <ul v-if="browserDialog.tabs.length" class="browser-tab-list" aria-labelledby="browser-tabs-heading" :aria-busy="browserDialog.loading">
+              <li v-for="tab in browserDialog.tabs" :key="tab.tab_id">
+                <button type="button" class="browser-tab" @click="viewBrowserTab(tab.tab_id)">
+                  <span class="codicon codicon-globe" aria-hidden="true"></span>
+                  <span><strong>{{ tab.title || tab.url }}</strong><small>{{ tab.url }}</small></span>
+                  <span class="codicon codicon-link-external" aria-hidden="true"></span>
+                </button>
+              </li>
+            </ul>
+            <p v-else-if="!browserDialog.error" class="setting-hint" role="status">{{ tr(browserDialog.loading ? 'settings.browserLoading' : 'settings.browserNoTabs') }}</p>
+          </template>
+        </div>
+      </section>
+    </div>
+
     <div v-if="localDialog.visible" class="editor-dialog-backdrop" role="presentation" @click.self="closeLocalDialog">
-      <section ref="localDialogElement" class="editor-dialog local-executor-dialog" role="dialog" aria-modal="true" aria-labelledby="local-executor-title" tabindex="-1" @keydown.esc.prevent.stop="closeLocalDialog" @keydown.tab="trapLocalDialogFocus">
+      <section ref="localDialogElement" class="editor-dialog connection-dialog local-executor-dialog" role="dialog" aria-modal="true" aria-labelledby="local-executor-title" tabindex="-1" @keydown.esc.prevent.stop="closeLocalDialog" @keydown.tab="trapConnectionDialogFocus">
         <div class="editor-dialog-header">
           <span class="codicon codicon-device-desktop" aria-hidden="true"></span>
           <h2 id="local-executor-title">{{ tr('local.title') }}</h2>
           <button type="button" class="icon-button" :aria-label="tr('action.close')" @click="closeLocalDialog">×</button>
         </div>
-        <div class="local-executor-content">
+        <div class="connection-content local-executor-content">
           <p>{{ tr('local.intro') }}</p>
           <p>{{ tr('local.consoleHint') }}</p>
           <template v-if="!localExecutor.state.connected">
@@ -1207,6 +1262,8 @@ import {
 } from "@/shared/file-utils.js";
 import { MarkdownUtils } from "@/shared/markdown-utils.js";
 import { CommonUtils } from "@/shared/common-utils.js";
+import { browserAvailable, browserDefinitions, runBrowserTool, showBrowserPage } from "@/shared/browser/index.js";
+import { connectExtension, disconnectExtension } from "@/shared/browser/connection.js";
 import { createPreviewSession, splitPreviewPath, PREVIEW_FRAME_SANDBOX, PREVIEW_VIEWPORT_MAX_SIZE } from "@/shared/preview/index.js";
 import { sandboxProviders } from "@/shared/preview/sandbox.js";
 import { createPreviewWindow } from "@/shared/preview/window.js";
@@ -1468,6 +1525,71 @@ const previewUrlSuffix = ref("");
 const previewType = ref("");
 const dirtyRevision = ref(0);
 const activeView = ref("explorer");
+const browserExtensionUrl = window.gtoolsBrowserConnect ? "" : `${import.meta.env.BASE_URL}browser-extension.zip`;
+const browserConnection = shallowRef(null);
+const browserConnecting = ref(false);
+const browserConnectionStatus = computed(() => browserConnection.value ? "connected" : browserConnecting.value ? "connecting" : "disconnected");
+const browserStatusText = computed(() => tr(`local.status.${browserConnectionStatus.value}`));
+const browserDialog = reactive({ visible: false, loading: false, tabs: [], error: "" });
+const browserDialogElement = ref(null);
+let browserDialogOpener;
+let browserListRequest = 0;
+
+function resetBrowserDialog() {
+  browserListRequest++;
+  browserDialog.loading = false;
+  browserDialog.tabs = [];
+  browserDialog.error = "";
+}
+
+function refreshBrowserConnection() {
+  browserConnection.value = browserAvailable() ? window.gtoolsBrowser : null;
+  resetBrowserDialog();
+  if (browserDialog.visible) void refreshBrowserTabs();
+}
+
+async function connectBrowserExtension(interactive = true) {
+  browserConnecting.value = true;
+  browserDialog.error = "";
+  try {
+    await connectExtension(interactive);
+  } catch (error) {
+    browserDialog.error = error.message;
+  } finally {
+    browserConnecting.value = false;
+  }
+}
+
+function openBrowserDialog(event) {
+  browserDialogOpener = event.currentTarget;
+  browserDialog.visible = true;
+  nextTick(() => browserDialogElement.value?.focus());
+  void refreshBrowserTabs();
+}
+
+function closeBrowserDialog() {
+  browserDialog.visible = false;
+  resetBrowserDialog();
+  nextTick(() => browserDialogOpener?.focus());
+}
+
+async function refreshBrowserTabs() {
+  const call = browserConnection.value;
+  if (!browserDialog.visible || !call) return;
+  // 切回编辑器和手动刷新可能重叠，只展示当前连接最近一次请求的结果。
+  const request = ++browserListRequest;
+  browserDialog.loading = true;
+  browserDialog.error = "";
+  try {
+    const tabs = await call("list");
+    if (request === browserListRequest) browserDialog.tabs = tabs;
+  } catch (error) {
+    if (request === browserListRequest) browserDialog.error = error.message;
+  } finally {
+    if (request === browserListRequest) browserDialog.loading = false;
+  }
+}
+
 const localExecutor = createLocalExecutorSession();
 const localIsWindows = /Windows/i.test(navigator.userAgent);
 const localDialog = reactive({ visible: false, platform: localIsWindows ? 'windows' : /Android/i.test(navigator.userAgent) ? 'android' : 'unix', terminal: 'powershell', token: '', listenAddress: '127.0.0.1', port: 0, template: localIsWindows ? 'powershell' : 'sh', connection: '', copied: false });
@@ -1834,6 +1956,10 @@ persistSettings();
 
 let editorReady;
 onMounted(() => {
+  window.addEventListener("gtools-browser-change", refreshBrowserConnection);
+  window.addEventListener("focus", refreshBrowserTabs);
+  refreshBrowserConnection();
+  void connectBrowserExtension(false);
   editorReady = initializeEditor();
   return editorReady;
 });
@@ -1905,6 +2031,9 @@ async function initializeEditor() {
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener("gtools-browser-change", refreshBrowserConnection);
+  window.removeEventListener("focus", refreshBrowserTabs);
+  disconnectExtension();
   document.removeEventListener("visibilitychange", updateEditorVisibility);
   resetGitPanel();
   localExecutor.dispose();
@@ -4491,7 +4620,7 @@ function collectFileNodes(nodes, maxItems = Number.POSITIVE_INFINITY) {
 }
 
 function handleGlobalCommandPaletteShortcut(event) {
-  if (dialogState.visible) return;
+  if (dialogState.visible || browserDialog.visible) return;
   if (event.isComposing) return;
   if (isShortcutEvent(settings.shortcuts.save, event)) {
     event.preventDefault();
@@ -7638,12 +7767,21 @@ async function runAiReadImageToolCall(args, imageInputs) {
   }
 }
 
+async function viewBrowserTab(tabId) {
+  try {
+    await showBrowserPage(tabId);
+  } catch (error) {
+    if (browserDialog.visible) browserDialog.error = error.message || String(error);
+    else await showAlert(error.message || String(error));
+  }
+}
+
 function buildImageInputMessage(images) {
   const content = [];
   images.forEach((image) => {
-    content.push({ type: "text", text: image.source === "preview_screenshot"
-      ? `Image attached from preview_screenshot: ${image.path} (revision ${image.revision})${image.stagedPath ? `; staged at ${image.stagedPath} (unsaved)` : ""}`
-      : `Image attached from read_image: ${image.path}` });
+    const revision = image.source === "preview_screenshot" ? ` (revision ${image.revision})` : "";
+    const staged = image.stagedPath ? `; staged at ${image.stagedPath} (unsaved)` : "";
+    content.push({ type: "text", text: `Image attached from ${image.source || "read_image"}: ${image.path}${revision}${staged}` });
     content.push({ type: "image", url: image.dataUrl, detail: "auto" });
   });
   return { role: "user", content };
@@ -7934,6 +8072,7 @@ function getAiAllToolDefinitions() {
     { type: "function", name: "read_file", requirements: ["workspace"], description: "Read workspace text including unsaved edits. end_line is the last line returned. Pass next_cursor to continue the same range, even mid-line. A null cursor ends the range.", parameters: { type: "object", properties: { path: { type: "string" }, offset: { type: "integer", minimum: 1, description: "First line (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines in the range." }, cursor: { type: "string", description: "This file's next_cursor. Omit offset and limit when continuing." }, max_chars: fileReadCharLimit }, required: ["path"] } },
     { type: "function", name: "read_files", requirements: ["workspace"], description: "Read 1–20 workspace text files including unsaved edits. Each result has its actual line range and next_cursor. Resume with cursors or read_file.", parameters: { type: "object", properties: { paths: { type: "array", minItems: 1, maxItems: AI_TOOL_MAX_READ_FILES, items: { type: "string" } }, offset: { type: "integer", minimum: 1, description: "First line per file (1-based)." }, limit: { type: "integer", minimum: 1, description: "Maximum lines per file." }, cursors: { type: "object", additionalProperties: { type: "string" }, description: "Map requested paths to their next_cursor. Omit offset and limit when continuing." }, max_chars_per_file: fileReadCharLimit }, required: ["paths"] } },
     { type: "function", name: "read_image", requirements: ["workspace"], description: aiToolDescription("Read an image file and attach it to the next model turn for visual analysis.", "Use this for screenshots, diagrams, mockups, and other workspace image files. Do not use it for non-image files or oversized images."), parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
+    ...browserDefinitions(),
     { type: "function", name: "preview_get_state", description: "Read the visible internal preview's path, revision, bridge, page_state and sharing status. An attached bridge can precede DOMContentLoaded or window.load; application resources can still be loading after window.load.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "preview_open", requirements: ["workspace"], description: "Preview HTML or Markdown with unsaved edits. Requires an available sandbox service. Workspace resources load on demand via relative URLs. Root-relative paths depend on the provider. No file:// access. Returns when the bridge connects, before all assets load.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative file path, optionally with a query string and fragment." } }, required: ["path"] } },
     { type: "function", name: "preview_refresh", requirements: ["workspace", "preview"], description: "Reload the visible preview from current workspace content, including unsaved edits. Temporary DOM and script changes reset.", parameters: { type: "object", properties: {} } },
@@ -8171,6 +8310,9 @@ async function runAiToolCall(call, args = {}, session = getActiveAiSession(), si
     throwIfAiAborted(signal);
     const availability = getAiToolAvailability(call.name);
     if (availability.found && !availability.available) return { ok: false, summary: tr("ai.summary.toolUnavailable", { tool: call.name, reason: availability.reason }) };
+    if (call.name.startsWith("browser_") && availability.found) {
+      return okTool(await aiToolBrowser(call.name, args, session, signal, imageInputs));
+    }
     switch (call.name) {
       case "get_tool_availability": return okTool(aiToolGetToolAvailability(args));
       case "preview_get_state":
@@ -8261,7 +8403,7 @@ function formatAiPreviewSummary(state) {
   return tr("ai.summary.previewDetails", { path: state.path, revision: state.revision, viewport: state.viewport ? `${state.viewport.width}x${state.viewport.height}` : tr("ai.summary.auto") });
 }
 
-function awaitAiPreviewOperation(promise, signal) {
+function awaitAiToolOperation(promise, signal) {
   if (!signal) return Promise.resolve(promise);
   return new Promise((resolve, reject) => {
     const abort = () => {
@@ -8269,10 +8411,56 @@ function awaitAiPreviewOperation(promise, signal) {
       reject(createAiAbortError());
     };
     signal.addEventListener("abort", abort, { once: true });
-    // 取消只释放宿主等待，不承诺中断 iframe 内正在执行的同步脚本。
+    // 取消只释放宿主等待，已进入页面的同步脚本可能仍会执行。
     Promise.resolve(promise).then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
     if (signal.aborted) abort();
   });
+}
+
+function relativeWorkspacePath(path) {
+  // normalizeWorkspacePath 会去掉根斜线，必须先拒绝绝对路径和 URL。
+  const raw = typeof path === "string" ? decodeWorkspacePath(path).trim() : "";
+  if (!raw || /^(?:[\\/]|[a-z][a-z\d+.-]*:)/i.test(raw)) throw new Error("path must be workspace-relative, not an absolute path or URL");
+  return normalizeWorkspacePath(path);
+}
+
+function screenshotPath(value) {
+  if (value === undefined || (typeof value === "string" && !value.trim())) return "";
+  const path = relativeWorkspacePath(value);
+  if (!/\.png$/i.test(path)) throw new Error("Screenshot path must end in .png");
+  return path;
+}
+
+async function stageScreenshot({ path, blob, session, signal, workspace, assertTarget }) {
+  assertFilePathAncestors(path);
+  if (hasExternalWriteOverlap(path, workspace.generation)) throw new Error(`File operation is already in progress: ${path}`);
+  await awaitAiToolOperation(awaitPendingFileLoads(workspace, path), signal);
+  assertCurrentWorkspace(workspace);
+  assertTarget?.();
+  if (findNodeByPath(tree.value, path) || getOpenFilesUnderPath(path).length || workspace.session.hasChange(path)) throw new Error(`File already exists: ${path}`);
+  await awaitAiToolOperation(trackFileLoad(workspace, path, () => stageImageFile({
+    path, blob, session, signal, createOnly: true, activate: false, workspace,
+  })), signal);
+}
+
+async function aiToolBrowser(name, args, session, signal, imageInputs) {
+  const path = name === "browser_screenshot" ? screenshotPath(args.path) : "";
+  if (!path) return awaitAiToolOperation(runBrowserTool(name, args, signal, imageInputs), signal);
+  if (!isWorkspaceLoaded()) throw new Error(tr("ai.error.noWorkspace"));
+
+  // 指定路径时先暂存，成功后才把本次截图附给模型。
+  const workspace = captureWorkspace();
+  const images = [];
+  const result = await awaitAiToolOperation(runBrowserTool(name, args, signal, images), signal);
+  assertCurrentWorkspace(workspace);
+  const [image] = images;
+  assertSpecialReadSize(path, FileUtils.getBase64DecodedSize(image.dataUrl), AI_IMAGE_MAX_FILE_SIZE, "AI browser screenshot");
+  const blob = FileUtils.base64ToBlob(image.dataUrl, image.mimeType);
+  await stageScreenshot({ path, blob, session, signal, workspace });
+  throwIfAiAborted(signal);
+  assertCurrentWorkspace(workspace);
+  imageInputs.push({ ...image, stagedPath: path });
+  return { ...result, image_path: path, dirty: true, mime_type: blob.type, size: blob.size };
 }
 
 async function aiToolPreview(name, args, session, signal, imageInputs) {
@@ -8309,26 +8497,17 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   }[name];
   if (records && args.since !== undefined && (typeof args.since !== "number" || !Number.isFinite(args.since) || args.since < 0)) throw new Error("since must be a nonnegative Unix timestamp in milliseconds");
 
-  let destination = "", suffix = "";
-  const hasScreenshotPath = args.path !== undefined && !(typeof args.path === "string" && !args.path.trim());
-  if (name === "preview_open" || (name === "preview_screenshot" && hasScreenshotPath)) {
-    // normalizeWorkspacePath 会去掉根斜线，必须先拒绝绝对路径和 URL。
-    const input = typeof args.path === "string" ? args.path : "";
-    const target = name === "preview_open" ? splitPreviewPath(input) : { path: input, suffix: "" };
-    const rawPath = decodeWorkspacePath(target.path).trim();
-    if (!rawPath || /^(?:[\\/]|[a-z][a-z\d+.-]*:)/i.test(rawPath)) throw new Error("path must be workspace-relative, not an absolute path or URL");
-    destination = normalizeWorkspacePath(target.path);
-    suffix = target.suffix;
-    if (name === "preview_screenshot" && !/\.png$/i.test(destination)) throw new Error("Screenshot path must end in .png");
-  }
+  const destination = name === "preview_screenshot" ? screenshotPath(args.path) : "";
   if (name === "preview_open") {
-    const file = await awaitAiPreviewOperation(ensureFileState(destination, { closed: true, workspace }), signal);
+    const target = splitPreviewPath(typeof args.path === "string" ? args.path : "");
+    const path = relativeWorkspacePath(target.path);
+    const file = await awaitAiToolOperation(ensureFileState(path, { closed: true, workspace }), signal);
     assertTarget();
-    if (file.deleted || !getPreviewType(file)) throw new Error(`File is not previewable: ${destination}`);
-    openPreview(file, suffix);
+    if (file.deleted || !getPreviewType(file)) throw new Error(`File is not previewable: ${path}`);
+    openPreview(file, target.suffix);
     targetSerial = previewTargetSerial;
   }
-  await awaitAiPreviewOperation(nextTick(), signal);
+  await awaitAiToolOperation(nextTick(), signal);
   assertTarget();
   frame = previewFrame.value;
   if (!getAiRequirementStatus("preview").met) throw new Error("No attached internal preview iframe");
@@ -8340,7 +8519,7 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
   while (true) {
     const pending = previewRenderPromise;
     try {
-      await awaitAiPreviewOperation(pending, signal);
+      await awaitAiToolOperation(pending, signal);
     } catch (error) {
       assertTarget();
       if (pending === previewRenderPromise) {
@@ -8349,12 +8528,12 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
         if (error.code !== "PREVIEW_BRIDGE_TIMEOUT" || !current.ready || current.error || current.path !== previewPath.value || current.suffix !== previewUrlSuffix.value) throw error;
       }
     }
-    await awaitAiPreviewOperation(nextTick(), signal);
+    await awaitAiToolOperation(nextTick(), signal);
     assertTarget();
     if (pending === previewRenderPromise) break;
   }
   if (name === "preview_set_viewport") {
-    await awaitAiPreviewOperation(previewSession.setViewport(args.reset === true ? null : { width: args.width, height: args.height }), signal);
+    await awaitAiToolOperation(previewSession.setViewport(args.reset === true ? null : { width: args.width, height: args.height }), signal);
     assertTarget();
     const state = getAiPreviewState();
     return { summary: tr("ai.summary.previewViewport", { details: formatAiPreviewSummary(state) }), ...state };
@@ -8371,7 +8550,7 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
     return { summary: tr(message, { count: entries.length, details: formatAiPreviewSummary(state) }), path: state.path, revision: state.revision, [field]: entries };
   }
   if (name === "preview_inspect" || name === "preview_evaluate") {
-    const result = await awaitAiPreviewOperation(name === "preview_inspect"
+    const result = await awaitAiToolOperation(name === "preview_inspect"
       ? previewSession.inspect({ selector: args.selector, limit: args.limit, includeStyles: args.include_styles, timeoutMs: args.timeout_ms })
       : previewSession.evaluate({ code: args.code, args: args.args, timeoutMs: args.timeout_ms }), signal);
     assertTarget();
@@ -8380,23 +8559,16 @@ async function aiToolPreview(name, args, session, signal, imageInputs) {
 
   const captureStatus = getAiRequirementStatus("preview_capture");
   if (!captureStatus.met) throw new Error(captureStatus.reason);
-  const image = await awaitAiPreviewOperation(previewSession.screenshot({ timeoutMs: args.timeout_ms }), signal);
+  const image = await awaitAiToolOperation(previewSession.screenshot({ timeoutMs: args.timeout_ms }), signal);
   assertTarget();
   if (image.path !== state.path || image.revision !== state.revision) throw new Error("Preview screenshot target changed");
   assertSpecialReadSize(image.path, image.blob.size, AI_IMAGE_MAX_FILE_SIZE, "AI preview screenshot");
-  const dataUrl = await awaitAiPreviewOperation(FileUtils.readFileAsDataUrl(image.blob), signal);
+  const dataUrl = await awaitAiToolOperation(FileUtils.readFileAsDataUrl(image.blob), signal);
   assertTarget();
   if (destination) {
-    assertFilePathAncestors(destination);
-    if (hasExternalWriteOverlap(destination, workspace.generation)) throw new Error(`File operation is already in progress: ${destination}`);
-    await awaitAiPreviewOperation(awaitPendingFileLoads(workspace, destination), signal);
-    assertTarget();
-    if (findNodeByPath(tree.value, destination) || getOpenFilesUnderPath(destination).length || workspace.session.hasChange(destination)) throw new Error(`File already exists: ${destination}`);
-    // 截图已完成版本校验；暂存自身会触发预览刷新，不能因此丢弃已采集的图片。
+    await stageScreenshot({ path: destination, blob: image.blob, session, signal, workspace, assertTarget });
+    // 暂存图片本身可能触发预览刷新，已校验的截图仍然有效。
     rendered = null;
-    await awaitAiPreviewOperation(trackFileLoad(workspace, destination, () => stageImageFile({
-      path: destination, blob: image.blob, session, signal, createOnly: true, activate: false, workspace,
-    })), signal);
   }
   assertTarget();
   imageInputs.push({ source: "preview_screenshot", path: image.path, revision: image.revision, stagedPath: destination, mimeType: "image/png", size: image.blob.size, dataUrl });
@@ -8619,7 +8791,10 @@ function beforeUnload(event) {
 }
 
 function handlePageHide(event) {
-  if (!event.persisted) previewSession.reset();
+  if (!event.persisted) {
+    disconnectExtension();
+    previewSession.reset();
+  }
   localExecutor.dispose();
   flushAiSessionChanges();
   cancelRunningSftpTasks();
@@ -10373,11 +10548,11 @@ function closeLocalDialog() {
   nextTick(() => localStatusButton.value?.focus());
 }
 
-function trapLocalDialogFocus(event) {
-  const elements = Array.from(localDialogElement.value?.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]') || []).filter((element) => element.getClientRects().length);
+function trapConnectionDialogFocus(event) {
+  const elements = Array.from(event.currentTarget.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]')).filter((element) => element.getClientRects().length);
   const first = elements[0], last = elements[elements.length - 1];
   if (!first) return;
-  if (event.shiftKey && (document.activeElement === first || document.activeElement === localDialogElement.value)) { event.preventDefault(); last.focus(); }
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === event.currentTarget)) { event.preventDefault(); last.focus(); }
   else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
 }
 
@@ -10964,10 +11139,10 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .icon-button { width: 28px; height: 28px; padding: 0; }
 .code-editor-view .small-button { padding: 5px 8px; font-size: 12px; }
 .code-editor-view .ai-panel-view { position: relative; }
-.code-editor-view .ai-panel-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
-.code-editor-view .ai-panel-header > div:first-child { min-width: 0; }
-.code-editor-view .ai-header-actions { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.code-editor-view .ai-header-actions button { flex: 0 0 auto; }
+.code-editor-view .ai-panel-header { flex-wrap: wrap; align-items: start; }
+.code-editor-view .ai-panel-header > div:first-child { min-width: 0; flex: 1 1 78px; }
+.code-editor-view .ai-header-actions { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; }
+.code-editor-view .ai-header-actions button { flex: 0 1 auto; min-width: 0; }
 .code-editor-view .ai-context-length { display: block; margin-top: 4px; color: var(--muted); font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; }
 .code-editor-view .panel-actions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 12px 12px; }
 .code-editor-view .panel-actions button,
@@ -11134,6 +11309,7 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .ai-tool-details > div { min-width: 0; max-width: 100%; }
 .code-editor-view .ai-tool-details strong { display: block; margin-bottom: 4px; }
 .code-editor-view .ai-tool-details pre { max-width: 100%; max-height: 240px; margin: 0; overflow-x: hidden; overflow-y: auto; overflow-wrap: anywhere; padding: 8px; border: 1px solid var(--border); border-radius: 5px; background: var(--editor); color: var(--text); font-family: Consolas, 'Courier New', monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.code-editor-view .ai-browser-open { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; color: var(--accent-strong); font-size: 12px; }
 .code-editor-view .ai-image-result { display: grid; width: 100%; min-width: 0; gap: 6px; padding: 6px; border-color: var(--border); background: var(--editor); color: var(--muted); font-size: 10px; text-align: left; }
 .code-editor-view .ai-image-result:hover { border-color: var(--accent-strong); background: var(--editor); color: var(--text); }
 .code-editor-view .ai-image-result img { width: 100%; max-height: 260px; border-radius: 4px; object-fit: contain; background: var(--panel); }
@@ -11169,6 +11345,14 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .setting-title-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .code-editor-view .setting-title-row button { padding: 4px 8px; font-size: 12px; }
 .code-editor-view .setting-action-button { padding: 7px 10px; }
+.code-editor-view .browser-settings-button, .code-editor-view .browser-extension-download { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.code-editor-view .browser-assistant-dialog .connection-content { font-size: 13px; }
+.code-editor-view .browser-tab-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; list-style: none; padding: 0; margin: 0; }
+.code-editor-view .browser-tab { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; width: 100%; text-align: left; padding: 9px 10px; }
+.code-editor-view .browser-tab strong, .code-editor-view .browser-tab small { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.code-editor-view .browser-tab small { color: var(--muted); }
+.code-editor-view .browser-extension-download { border: 1px solid var(--border); border-radius: 4px; color: var(--text); background: var(--button); text-decoration: none; }
+.code-editor-view .browser-extension-download:hover { background: var(--button-hover); border-color: var(--button-hover-border); }
 .code-editor-view .setting-inline-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
 .code-editor-view .setting-inline-row button { padding: 7px 10px; }
 .code-editor-view .keybinding-card { padding: 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-soft); }
@@ -11418,7 +11602,7 @@ function getTreeIconClass(node, collapsed = false) {
   .code-editor-view.side-panel-hidden .side-panel { display: none; }
   .code-editor-view .side-panel-resizer { display: none; }
   .code-editor-view .activity-button { width: 44px; height: 44px; }
-  .code-editor-view .ai-panel-header { grid-template-columns: minmax(0, 1fr) max-content; align-items: start; gap: 12px; padding-right: 12px; }
+  .code-editor-view .ai-panel-header { gap: 10px; padding-right: 12px; }
   .code-editor-view .ai-header-actions { width: max-content; justify-content: flex-end; gap: 8px; }
   .code-editor-view .ai-header-actions .icon-button { width: 36px; height: 36px; }
   .code-editor-view .ai-context-length { font-size: 10px; }
@@ -11437,12 +11621,12 @@ function getTreeIconClass(node, collapsed = false) {
   .code-editor-view .editor-dialog-actions button { width: 100%; }
 }
 
-.code-editor-view .local-executor-content { padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
-.code-editor-view .local-executor-content p { margin: 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.code-editor-view .connection-content { padding: 12px; overflow: auto; display: flex; flex-direction: column; gap: 12px; }
+.code-editor-view .connection-content p { margin: 0; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .code-editor-view .local-executor-content label, .code-editor-view .local-executor-content form { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
-.code-editor-view .local-executor-content textarea, .code-editor-view .local-executor-content select, .code-editor-view .local-executor-content input:not([type="checkbox"]) { width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 4px; color: inherit; background: var(--input); }
+.code-editor-view .local-executor-content textarea, .code-editor-view .local-executor-content select, .code-editor-view .connection-content input:not([type="checkbox"]) { width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 4px; color: inherit; background: var(--input); }
 .code-editor-view .local-whitelist-field { display: flex; flex-direction: column; gap: 8px; }
-.code-editor-view .local-executor-content h3 { margin: 0; font-size: 13px; }
+.code-editor-view .connection-content h3 { margin: 0; font-size: 13px; }
 .code-editor-view .local-executor-content textarea { resize: vertical; font-family: monospace; }
 .code-editor-view .local-executor-content .local-check { flex-direction: row; align-items: flex-start; }
 .code-editor-view .local-check input { margin-top: 3px; }
@@ -11459,13 +11643,13 @@ function getTreeIconClass(node, collapsed = false) {
 .code-editor-view .local-task-details { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
 .code-editor-view .local-task-details h4 { margin: 0; font-size: 12px; }
 .code-editor-view .local-task-details pre { margin: 0; padding: 8px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; color: inherit; background: var(--input); border-radius: 4px; }
-.code-editor-view .local-executor-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); padding: 16px; }
-.code-editor-view .local-executor-dialog .editor-dialog-header h2 { flex: 1; }
-.code-editor-view .local-executor-dialog .local-executor-content { min-height: 0; }
-.code-editor-view .local-status-button { position: relative; }
-.code-editor-view .local-status-dot { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 1px var(--panel); }
-.code-editor-view .local-status-connected .local-status-dot { background: #3fb950; }
-.code-editor-view .local-status-connecting .local-status-dot { background: #d29922; }
+.code-editor-view .connection-dialog { width: min(760px, calc(100vw - 32px)); max-height: calc(100dvh - 40px); padding: 16px; }
+.code-editor-view .connection-dialog .editor-dialog-header h2 { flex: 1; }
+.code-editor-view .connection-dialog .connection-content { min-height: 0; min-width: 0; }
+.code-editor-view .local-status-button, .code-editor-view .browser-status-button { position: relative; }
+.code-editor-view .local-status-dot, .code-editor-view .browser-status-dot { position: absolute; top: 3px; right: 3px; width: 7px; height: 7px; border-radius: 50%; background: var(--muted); box-shadow: 0 0 0 1px var(--panel); }
+.code-editor-view .local-status-connected .local-status-dot, .code-editor-view .browser-status-connected .browser-status-dot { background: #3fb950; }
+.code-editor-view .local-status-connecting .local-status-dot, .code-editor-view .browser-status-connecting .browser-status-dot { background: #d29922; }
 .code-editor-view .local-status-unreachable .local-status-dot { background: #f85149; }
 
 </style>

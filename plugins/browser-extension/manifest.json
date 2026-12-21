@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "default_locale": "en",
+  "name": "__MSG_extensionName__",
+  "version": "1.0.0",
+  "description": "__MSG_extensionDescription__",
+  "minimum_chrome_version": "118",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0MuxR8Oh0vA+fBw7ZLqo35iNqpOEOaiMi7evoywAMTXetaEvr+ZiP0Sg2VV7YbraWzO1h5bwfoJiHJav6kXDFKrMYbJqwxN0MtvSUV2AdCMPU323o+Myv3HFGQ182tHPc/wBMVCxn1kEh48v4E6Uqud3H6Uv5RH8F5daBPX29NtWAD43QndvpdbgRgqrxDEjzWeFA2nu+uoq5u2o7OiQN1jDyKkcDZ5yvoDlE90wmUqyxcNooim+CebyBKkSQ38PAXsirp96//RZiaTPeHeqSRbBGSGgs7JquHaUDKq2fVCSbES4hCGNpXmB6qtTk6TURabGjWMCIEK/pcgej9MPgwIDAQAB",
+  "externally_connectable": {"matches": ["https://*/*", "http://*/*"]},
+  "web_accessible_resources": [{"resources": ["popup.html"], "matches": ["https://*/*", "http://*/*"]}],
+  "content_security_policy": {"extension_pages": "script-src 'self'; object-src 'self'; frame-ancestors 'none'"},
+  "permissions": ["activeTab", "tabs", "scripting", "debugger", "storage"],
+  "background": {"service_worker": "worker.js"},
+  "action": {"default_title": "__MSG_extensionName__", "default_popup": "popup.html"}
+}

@@ -12,7 +12,7 @@ test.use({
     },
 });
 
-async function setup(page, {backend = false, memoryLimits = {}} = {}) {
+async function setup(page, {backend = false, memoryLimits = {}, openWorkspace = true} = {}) {
     const requests = [];
     let pending = [], sequence = 0;
     await page.addInitScript(({backend, memoryLimits}) => {
@@ -50,22 +50,24 @@ async function setup(page, {backend = false, memoryLimits = {}} = {}) {
     });
     await page.goto('/codeEditor');
     await expect(page.locator('.monaco-host:not(.diff-host) .monaco-editor')).toBeAttached({timeout: 15000});
-    await page.evaluate(async () => {
-        const root = await navigator.storage.getDirectory();
-        for await (const [name] of root.entries()) await root.removeEntry(name, {recursive: true});
-        for (const [name, content] of Object.entries({
-            'index.html': '<style>body{background:rgb(20,180,60)}</style><h1>Original</h1><script src="main.js"></script>',
-            'main.js': 'document.querySelector("h1").dataset.version="saved";',
-            'existing.png': 'existing-file-content',
-        })) {
-            const handle = await root.getFileHandle(name, {create: true});
-            const writable = await handle.createWritable();
-            await writable.write(content);
-            await writable.close();
-        }
-    });
-    await page.getByRole('button', {name: 'Open Browser Folder', exact: true}).click();
-    await expect(page.locator('.file-tree').getByTitle('index.html', {exact: true})).toBeVisible();
+    if (openWorkspace) {
+        await page.evaluate(async () => {
+            const root = await navigator.storage.getDirectory();
+            for await (const [name] of root.entries()) await root.removeEntry(name, {recursive: true});
+            for (const [name, content] of Object.entries({
+                'index.html': '<style>body{background:rgb(20,180,60)}</style><h1>Original</h1><script src="main.js"></script>',
+                'main.js': 'document.querySelector("h1").dataset.version="saved";',
+                'existing.png': 'existing-file-content',
+            })) {
+                const handle = await root.getFileHandle(name, {create: true});
+                const writable = await handle.createWritable();
+                await writable.write(content);
+                await writable.close();
+            }
+        });
+        await page.getByRole('button', {name: 'Open Browser Folder', exact: true}).click();
+        await expect(page.locator('.file-tree').getByTitle('index.html', {exact: true})).toBeVisible();
+    }
 
     async function start(calls) {
         const startIndex = requests.length;
@@ -567,3 +569,93 @@ async function readFile(page, path, binary = false) {
         }
     }, {path, binary});
 }
+
+async function connectBrowser(page) {
+    await page.evaluate(() => {
+        window.gtoolsBrowser = async (action, args) => {
+            if (action === 'cookies') {
+                window.cookieRequest = args;
+                return {cookies: [{name: 'theme', path: '/', http_only: true}]};
+            }
+            if (action === 'show') window.shownTab = args.tab_id;
+            if (action === 'evaluate') return {width: 360, height: 720};
+            if (action === 'screenshot') {
+                const data = document.createElement('canvas').toDataURL().split(',')[1];
+                return {data, width: 300, height: 150};
+            }
+            return {tab_id: 'sample', url: 'https://example.org/', revision: 1, title: 'Example'};
+        };
+        window.dispatchEvent(new Event('gtools-browser-change'));
+    });
+}
+
+test('浏览器助手按宿主能力启用，查看网页定位原标签，截图只通过图片传给模型', async ({page}) => {
+    const ai = await setup(page);
+    const {request} = await ai.run([['get_tool_availability', {names: ['browser_open']}]]);
+    expect(request.tools.some(tool => tool.name === 'browser_open')).toBe(false);
+    await connectBrowser(page);
+    // 同一会话从断开变为连接后，首个模型请求就要带上浏览器工具。
+    const next = ai.requests.length;
+    const {results, images} = await ai.run([
+        ['browser_open', {url: 'https://example.org/'}], ['browser_screenshot', {tab_id: 'sample'}],
+        ['get_tool_availability', {names: ['browser_open', 'browser_tabs']}],
+    ]);
+    expect(ai.requests[next].tools.map(tool => tool.name)).toEqual(expect.arrayContaining(['browser_open', 'browser_tabs']));
+    expect(results[2].tools.map(tool => tool.available)).toEqual([true, true]);
+    expect(results[0]).toMatchObject({ok: true, tab_id: 'sample'});
+    expect(results[1]).toMatchObject({ok: true, width: 300, viewport_css: {width: 360}});
+    expect(JSON.stringify(results)).not.toContain('base64');
+    expect(images).toHaveLength(1);
+    await page.getByRole('button', {name: 'View page'}).click();
+    expect(await page.evaluate(() => window.shownTab)).toBe('sample');
+});
+
+test('Cookie 工具沿用当前标签的版本与地址，不需要工作区', async ({page}) => {
+    const ai = await setup(page, {openWorkspace: false});
+    await connectBrowser(page);
+    const {request, results} = await ai.run([
+        ['browser_cookies', {action: 'list', tab_id: 'sample', url: 'https://other.example.org/'}],
+    ]);
+    const tool = request.tools.find(tool => tool.name === 'browser_cookies');
+    expect(tool.parameters.properties.action.enum).toEqual(['list', 'set', 'delete', 'clear']);
+    expect(await page.evaluate(() => window.cookieRequest)).toEqual({tab_id: 'sample', revision: 1, operation: 'list'});
+    expect(results[0]).toMatchObject({ok: true, cookies: [{name: 'theme', path: '/', http_only: true}]});
+});
+
+test('浏览器截图只在指定路径时暂存，保存前能读回原图，不能覆盖已有文件', async ({page}) => {
+    const ai = await setup(page);
+    await connectBrowser(page);
+    const path = 'screenshots/browser.png';
+    const capture = path => ['browser_screenshot', {tab_id: 'sample', path}];
+    const staged = await ai.run([capture(path)]);
+    const tool = staged.request.tools.find(tool => tool.name === 'browser_screenshot');
+    expect(tool.parameters.properties).toHaveProperty('path');
+    expect(staged.results[0]).toMatchObject({ok: true, image_path: path, dirty: true, mime_type: 'image/png'});
+    expect(staged.images).toHaveLength(1);
+    expect(JSON.stringify(staged.results)).not.toContain('base64');
+    const bytes = [...Buffer.from(staged.images[0].image_url.split(',')[1], 'base64')];
+    expect(staged.results[0].size).toBe(bytes.length);
+    expect(await readFile(page, path, true)).toBeNull();
+
+    const rejected = await ai.run([path, 'existing.png', '../escape.png', '/absolute.png', 'test.jpg'].map(capture));
+    expect(rejected.results.every(result => !result.ok)).toBe(true);
+    expect(rejected.images).toHaveLength(0);
+    expect(await readFile(page, 'existing.png')).toBe('existing-file-content');
+    const read = await ai.run([['read_image', {path}]]);
+    expect(read.images[0].image_url).toBe(staged.images[0].image_url);
+    await page.getByRole('button', {name: 'Changes', exact: true}).click();
+    const change = page.locator('.change-row').filter({has: page.locator('small', {hasText: path})});
+    await change.getByRole('checkbox').check();
+    await page.getByRole('button', {name: 'Save Selected', exact: true}).click();
+    await expect(change).toHaveCount(0);
+    expect(await readFile(page, path, true)).toEqual(bytes);
+});
+
+test('没有工作区时浏览器截图仍可附图，指定保存路径才需要工作区', async ({page}) => {
+    const ai = await setup(page, {openWorkspace: false});
+    await connectBrowser(page);
+    const {results, images} = await ai.run([undefined, null, '  ', 'page.png'].map(path =>
+        ['browser_screenshot', {tab_id: 'sample', path}]));
+    expect(results.map(result => result.ok)).toEqual([true, true, true, false]);
+    expect(images).toHaveLength(3);
+});

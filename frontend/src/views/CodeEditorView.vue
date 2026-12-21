@@ -8024,7 +8024,7 @@ function getAiAllToolDefinitions() {
     { type: "function", name: "get_tool_availability", description: "Check tools whose availability is unclear or may have changed since the workspace context.", parameters: { type: "object", properties: {
       names: { type: "array", items: { type: "string" }, description: "Tool names to check. Omit for all." }
     } } },
-    { type: "function", name: "load_credentials", requirements: ["workspace"], description: "Load single-line KEY=VALUE entries from a workspace file into memory. Later loads replace matching keys. Only names and sources are returned. Pass key names in run_javascript.credentials or request_proxy.credentials; SSH and executor shells do not inherit them.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative credential file path." } }, required: ["path"] } },
+    { type: "function", name: "load_credentials", requirements: ["workspace"], description: "Load single-line KEY=VALUE entries from a workspace file into memory. Later loads replace matching keys. Only names and sources are returned. Pass key names in the credentials array of run_javascript, request_proxy, browser_cookies (import), browser_fill or browser_evaluate. SSH and executor shells do not inherit them.", parameters: { type: "object", properties: { path: { type: "string", description: "Workspace-relative credential file path." } }, required: ["path"] } },
     { type: "function", name: "list_credentials", requirements: ["workspace"], description: "List loaded credential key names and source files. Values stay private.", parameters: { type: "object", properties: {} } },
     { type: "function", name: "run_javascript", description: aiToolDescription(
       aiJavaScriptReference.trim(),
@@ -8445,7 +8445,7 @@ async function stageScreenshot({ path, blob, session, signal, workspace, assertT
 
 async function aiToolBrowser(name, args, session, signal, imageInputs) {
   const path = name === "browser_screenshot" ? screenshotPath(args.path) : "";
-  if (!path) return awaitAiToolOperation(runBrowserTool(name, args, signal, imageInputs), signal);
+  if (!path) return awaitAiToolOperation(runBrowserTool(name, args, signal, imageInputs, {credentialStore: aiCredentialStore}), signal);
   if (!isWorkspaceLoaded()) throw new Error(tr("ai.error.noWorkspace"));
 
   // 指定路径时先暂存，成功后才把本次截图附给模型。

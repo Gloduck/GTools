@@ -1,6 +1,7 @@
 const AI_CREDENTIAL_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const AI_CREDENTIAL_TEMPLATE_PATTERN = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:\|(raw|urlencode|json|base64))?\}/g;
-const AI_CREDENTIAL_MAX_VALUE_BYTES = 2048;
+// 单个键也可以保存包含多项的完整 Cookie 请求头。
+const AI_CREDENTIAL_MAX_VALUE_BYTES = 16 * 1024;
 
 function parseAiCredentialText(content) {
     const values = new Map();

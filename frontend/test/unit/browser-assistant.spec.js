@@ -10,6 +10,32 @@ test('普通网页不注册宿主工具', async ({page}) => {
     expect(await page.evaluate(async () => (await import('/src/shared/browser/index.js')).browserDefinitions())).toEqual([]);
 });
 
+test('凭据参数错误时不执行网页操作，空数组仍按普通文本填写', async ({page}) => {
+    await page.goto('/test/runtime-harness.html');
+    const {errors, operations} = await page.evaluate(async () => {
+        const {runBrowserTool} = await import('/src/shared/browser/index.js');
+        const {AiCredentialStore} = await import('/src/shared/ai-credential-store.js');
+        const operations = [];
+        const call = async (action, params) => {
+            if (action === 'state') return {url: 'https://example.test/', revision: 1};
+            operations.push([action, params.script?.includes('${FIELD}')]);
+            return {value: true};
+        };
+        const options = {call, credentialStore: new AiCredentialStore()};
+        const run = (name, args) => runBrowserTool(name, {tab_id: 'sample', ...args}, null, [], options);
+        const field = {ref: 'r1', text: '${FIELD}'};
+        const errors = await Promise.all([
+            run('browser_fill', {...field, credentials: {}}),
+            run('browser_evaluate', {code: 'true', credentials: 2}),
+            run('browser_cookies', {action: 'set', name: 'theme', value: '${FIELD}', credentials: ['FIELD']}),
+        ].map(task => task.then(() => null, error => error.message)));
+        await run('browser_fill', {...field, credentials: []});
+        return {errors, operations};
+    });
+    expect(errors).toEqual([expect.stringMatching(/array/i), expect.stringMatching(/array/i), expect.stringMatching(/import/i)]);
+    expect(operations).toEqual([['evaluate', true]]);
+});
+
 test('取消截图后丢弃迟到的图片', async ({page}) => {
     await page.goto('/test/runtime-harness.html');
     const result = await page.evaluate(async () => {
@@ -23,7 +49,7 @@ test('取消截图后丢弃迟到的图片', async ({page}) => {
             controller.abort();
             return {width: 1, height: 1, data: 'late'};
         };
-        const error = await runBrowserTool('browser_screenshot', {tab_id: '1'}, controller.signal, images, call)
+        const error = await runBrowserTool('browser_screenshot', {tab_id: '1'}, controller.signal, images, {call})
             .catch(error => error.name);
         return {error, images};
     });
@@ -294,6 +320,37 @@ test('Cookie 仅返回元数据，按当前网页和路径增删改查', async (
         await expect(cookies('delete', {name: 'theme'})).rejects.toThrow(/域名/);
         expect(await cookies('delete', {name: 'theme', domain})).toMatchObject({deleted: 1});
         expect((await cookies('list')).cookies).toMatchObject([{domain: 'shop.example.test', http_only: true}]);
+
+        const importHeader = (redirect = false) => editor.evaluate(async ({tab_id, redirect}) => {
+            const {AiCredentialStore} = await import('/src/shared/ai-credential-store.js');
+            const {runBrowserTool} = await import('/src/shared/browser/index.js');
+            const credentialStore = new AiCredentialStore();
+            credentialStore.load('env.ini', 'SITE=theme=sample-new==; view=grid%2Fsmall; empty=');
+            return runBrowserTool('browser_cookies', {tab_id, action: 'import', credentials: ['SITE']}, null, [], {
+                credentialStore,
+                call: async (action, args) => {
+                    // 在获取文档版本后、首次写入前切换站点，验证旧版本不能写入新页面。
+                    if (redirect && action === 'cookies') await window.navigateBeforeWrite();
+                    return window.gtoolsBrowser(action, args);
+                },
+            });
+        }, {tab_id, redirect});
+        const imported = await importHeader();
+        expect(imported.imported).toBe(3);
+        expect(JSON.stringify(imported)).not.toContain('sample-new');
+        const saved = await context.cookies(site);
+        expect(saved.map(({name, value}) => [name, value]).sort()).toEqual([
+            ['empty', ''], ['theme', 'sample-new=='], ['view', 'grid%2Fsmall'],
+        ]);
+        for (const item of saved) expect(item).toMatchObject({domain: 'shop.example.test', path: '/', secure: true, httpOnly: true});
+
+        const nextSite = 'https://next.example.test/';
+        await page.route(nextSite, route => route.fulfill({body: '<title>Next</title>'}));
+        await editor.exposeFunction('navigateBeforeWrite', async () => {
+            await page.goto(nextSite);
+        });
+        await expect(importHeader(true)).rejects.toThrow(/Imported 0\/3/);
+        expect(await context.cookies(nextSite)).toEqual([]);
     } finally {
         server.close();
         await context?.close();

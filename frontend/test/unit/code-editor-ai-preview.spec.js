@@ -12,7 +12,7 @@ test.use({
     },
 });
 
-async function setup(page, {backend = false, memoryLimits = {}, openWorkspace = true} = {}) {
+async function setup(page, {backend = false, memoryLimits = {}, openWorkspace = true, files = {}} = {}) {
     const requests = [];
     let pending = [], sequence = 0;
     await page.addInitScript(({backend, memoryLimits}) => {
@@ -51,20 +51,21 @@ async function setup(page, {backend = false, memoryLimits = {}, openWorkspace = 
     await page.goto('/codeEditor');
     await expect(page.locator('.monaco-host:not(.diff-host) .monaco-editor')).toBeAttached({timeout: 15000});
     if (openWorkspace) {
-        await page.evaluate(async () => {
+        await page.evaluate(async files => {
             const root = await navigator.storage.getDirectory();
             for await (const [name] of root.entries()) await root.removeEntry(name, {recursive: true});
             for (const [name, content] of Object.entries({
                 'index.html': '<style>body{background:rgb(20,180,60)}</style><h1>Original</h1><script src="main.js"></script>',
                 'main.js': 'document.querySelector("h1").dataset.version="saved";',
                 'existing.png': 'existing-file-content',
+                ...files,
             })) {
                 const handle = await root.getFileHandle(name, {create: true});
                 const writable = await handle.createWritable();
                 await writable.write(content);
                 await writable.close();
             }
-        });
+        }, files);
         await page.getByRole('button', {name: 'Open Browser Folder', exact: true}).click();
         await expect(page.locator('.file-tree').getByTitle('index.html', {exact: true})).toBeVisible();
     }
@@ -617,9 +618,83 @@ test('Cookie 工具沿用当前标签的版本与地址，不需要工作区', a
         ['browser_cookies', {action: 'list', tab_id: 'sample', url: 'https://other.example.org/'}],
     ]);
     const tool = request.tools.find(tool => tool.name === 'browser_cookies');
-    expect(tool.parameters.properties.action.enum).toEqual(['list', 'set', 'delete', 'clear']);
+    expect(tool.parameters.properties.action.enum).toEqual(['list', 'set', 'delete', 'clear', 'import']);
     expect(await page.evaluate(() => window.cookieRequest)).toEqual({tab_id: 'sample', revision: 1, operation: 'list'});
     expect(results[0]).toMatchObject({ok: true, cookies: [{name: 'theme', path: '/', http_only: true}]});
+});
+
+test('按凭据名直接导入整串 Cookie，模型和对话不接收原文', async ({page}) => {
+    const secret = 'sample-private-' + 'a'.repeat(2100) + '==';
+    const ai = await setup(page, {files: {'env.ini': `SITE="Cookie: theme=dark; layout=${secret};"`}});
+    await connectBrowser(page);
+    const load = await ai.run([['load_credentials', {path: 'env.ini'}]]);
+    expect(load.results[0]).toMatchObject({ok: true, loaded_keys: ['SITE']});
+    const {results} = await ai.run([['browser_cookies', {tab_id: 'sample', action: 'import', credentials: ['SITE']}]]);
+    expect(results[0]).toMatchObject({ok: true, imported: 2});
+    expect(await page.evaluate(() => window.cookieRequest)).toEqual({
+        tab_id: 'sample', revision: 1, operation: 'set', name: 'layout', value: secret, secure: true, http_only: true,
+    });
+    expect(JSON.stringify(ai.requests)).not.toContain('sample-private');
+    await page.locator('.ai-tool-toggle').filter({hasText: 'browser_cookies'}).last().click();
+    await expect(page.locator('.ai-tool-details').last()).toContainText('SITE');
+    await expect(page.locator('.ai-chat-messages')).not.toContainText('sample-private');
+});
+
+test('Cookie 凭据缺失、格式错误或同名项有歧义时不写入任何一项', async ({page}) => {
+    const ai = await setup(page, {files: {'env.ini': 'BAD=a=sample-private; broken\nDUP=a=1; a=2\nEMPTY='}});
+    await connectBrowser(page);
+    await ai.run([['load_credentials', {path: 'env.ini'}]]);
+    const {results} = await ai.run(['MISSING', 'BAD', 'DUP', 'EMPTY'].map(key =>
+        ['browser_cookies', {tab_id: 'sample', action: 'import', credentials: [key]}]));
+    expect(results.map(item => item.summary)).toEqual([
+        'Credentials not loaded: MISSING', 'Invalid Cookie header', 'Duplicate cookie name in Cookie header', 'Empty Cookie header',
+    ]);
+    expect(await page.evaluate(() => window.cookieRequest)).toBeUndefined();
+    expect(JSON.stringify(ai.requests)).not.toContain('sample-private');
+});
+
+test('网页填表和表达式只使用本次声明的键，凭据不进入原始调用和默认结果', async ({page}) => {
+    const sample = 'sample-private-"\\${NAME}';
+    const ai = await setup(page, {files: {'env.ini': `FIELD=${sample}\nOTHER=sample-hidden`}});
+    const target = await page.context().newPage();
+    await target.route('https://example.org/', route => route.fulfill({
+        contentType: 'text/html', body: '<input aria-label="Field" type="password">',
+    }));
+    await target.goto('https://example.org/');
+    await page.bringToFront();
+    // 在独立页面执行与宿主收到的相同表达式，避免把目标页面状态混进编辑器。
+    await page.exposeFunction('runOnTarget', script => target.evaluate(script));
+    await connectBrowser(page);
+    await page.evaluate(() => {
+        const call = window.gtoolsBrowser;
+        window.gtoolsBrowser = (action, args) => action === 'evaluate' ? window.runOnTarget(args.script) : call(action, args);
+    });
+    const {results, request} = await ai.run([['load_credentials', {path: 'env.ini'}], ['browser_snapshot', {tab_id: 'sample'}]]);
+    for (const name of ['browser_fill', 'browser_evaluate']) {
+        expect(request.tools.find(tool => tool.name === name).parameters.properties.credentials.items.type).toBe('string');
+    }
+    const ref = results[1].snapshot.match(/"Field".*?\[ref=([^\]]+)/)[1];
+    const args = {tab_id: 'sample', credentials: ['FIELD']};
+    const fill = ['browser_fill', {...args, ref, text: 'test-${FIELD}'}];
+    const expression = 'Promise.resolve({matches: document.querySelector("input").value === `test-${credentials.FIELD}`, keys: Object.keys(credentials)})';
+    const evaluate = ['browser_evaluate', {...args, code: expression}];
+    const invalid = await ai.run([
+        ['browser_fill', {...args, ref, text: '${OTHER}'}],
+        ['browser_evaluate', {...args, credentials: ['MISSING'], code: 'true'}],
+    ]);
+    expect(invalid.results.every(result => !result.ok)).toBe(true);
+    await expect(target.locator('input')).toHaveValue('');
+    const {results: [filled, evaluated]} = await ai.run([fill, evaluate]);
+    expect(filled.ok).toBe(true);
+    await expect(target.locator('input')).toHaveValue('test-' + sample);
+    expect(evaluated).toMatchObject({ok: true, value: {matches: true, keys: ['FIELD']}});
+    await page.locator('.ai-tool-toggle').filter({hasText: 'browser_fill'}).last().click();
+    await expect(page.locator('.ai-tool-details').last()).toContainText('test-${FIELD}');
+    await expect(page.locator('.ai-chat-messages')).not.toContainText('sample-private');
+    expect(await target.evaluate(() => Object.hasOwn(window, 'credentials'))).toBe(false);
+    expect(JSON.stringify(ai.requests)).not.toContain('sample-private');
+    expect(JSON.stringify(ai.requests)).not.toContain('sample-hidden');
+    await target.close();
 });
 
 test('浏览器截图只在指定路径时暂存，保存前能读回原图，不能覆盖已有文件', async ({page}) => {

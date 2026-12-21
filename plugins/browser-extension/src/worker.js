@@ -11,14 +11,14 @@ const send = (id, method, params = {}) => chrome.debugger.sendCommand({tabId: id
 const tabKey = id => 'tab-' + id;
 const tabId = (editor, id) => editor.session + ':' + id;
 
-function pageUrl(value, editor) {
+function pageUrl(value) {
     if (!value || !/^https?:/i.test(value)) return null;
     const url = new URL(value);
-    return url.origin === editor.origin || url.username || url.password ? null : url;
+    return url.username || url.password ? null : url;
 }
 
-function webUrl(value, editor) {
-    const url = pageUrl(value, editor);
+function webUrl(value) {
+    const url = pageUrl(value);
     if (!url) throw Error(t('chooseWebPage'));
     return url;
 }
@@ -29,7 +29,7 @@ function describe(info, editor) {
     // 创建标签后，Chrome 在首次提交文档前可能同时清空 url 和 pendingUrl。
     const current = info.url === 'about:blank' ? '' : info.url;
     const pending = info.pendingUrl || (info.status === 'loading' && openingTabs.get(info.id));
-    const url = pageUrl(current || pending, editor);
+    const url = pageUrl(current || pending);
     if (!url) return null;
     return {tab_id: tabId(editor, info.id), url: url.href, title: info.title || url.href,
         visible: info.active, loading: info.status === 'loading'};
@@ -219,7 +219,7 @@ async function inspect(tab, editor) {
         send(tab.id, 'Page.getFrameTree'), chrome.tabs.get(tab.id),
     ]);
     const url = frame.url + (frame.urlFragment || '');
-    if (frame.url !== 'about:blank') webUrl(url, editor);
+    if (frame.url !== 'about:blank') webUrl(url);
     await checkAccess(tab.owner);
     const navigating = frame.url === 'about:blank' || !!info.pendingUrl;
     return {tab_id: tabId(editor, tab.id), title: info.title || url, url, visible: info.active,
@@ -312,7 +312,7 @@ async function run({action, args}, editor) {
         return pages.map(page => describe(page, editor)).filter(Boolean);
     }
     if (action === 'open') {
-        const url = webUrl(args.url, editor).href;
+        const url = webUrl(args.url).href;
         const created = await chrome.tabs.create({url, active: false});
         if (!created.url || created.url === 'about:blank') openingTabs.set(created.id, url);
         return {tab_id: tabId(editor, created.id), url, loading: true};
@@ -338,7 +338,7 @@ async function run({action, args}, editor) {
         case 'state': return state;
         case 'cookies': return manageCookies(tab, state, args);
         case 'goto': {
-            const url = webUrl(args.url, editor).href;
+            const url = webUrl(args.url).href;
             const result = await send(id, 'Page.navigate', {url});
             if (result.errorText) throw Error(result.errorText);
             return {...state, url, loading: true};
@@ -348,7 +348,7 @@ async function run({action, args}, editor) {
         case 'stop': await send(id, 'Page.stopLoading'); break;
         case 'reload': await send(id, 'Page.reload'); break;
         case 'evaluate': {
-            const origin = JSON.stringify(webUrl(state.url, editor).origin);
+            const origin = JSON.stringify(webUrl(state.url).origin);
             const {result, exceptionDetails} = await send(id, 'Runtime.evaluate', {
                 expression: `(() => {
                     if (location.origin !== ${origin}) throw Error(${JSON.stringify(t('pageUrlChanged'))});

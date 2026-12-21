@@ -138,7 +138,9 @@ test('扩展记住编辑器地址，其他标签不能接管，撤销时释放�
         await requestApproval('允许并记住');
         expect(await connect(other)).toBe(false);
         await stopExtensionWorker(editor, worker.url());
-        expect(await editor.evaluate(() => window.gtoolsBrowser('list'))).toEqual([]);
+        // 同地址的另一个标签可以被操作，但连接所在的标签不列入操作目标。
+        const pages = await editor.evaluate(() => window.gtoolsBrowser('list'));
+        expect(pages).toMatchObject([{url, visible: true}]);
 
         // 同地址的其他标签和编辑器内的子框架都不能直接向扩展发起操作。
         const directList = page => page.evaluate(id => chrome.runtime.sendMessage(id, {action: 'list', args: {}}),
@@ -157,7 +159,8 @@ test('扩展记住编辑器地址，其他标签不能接管，撤销时释放�
         await frame.goto(url + '?preview=2');
         await run('show', {tab_id: opened.tab_id});
         await editor.evaluate(() => history.replaceState(history.state, '', '?project=1#files'));
-        expect(await run('list')).toMatchObject([{tab_id: opened.tab_id}]);
+        const ids = (await run('list')).map(tab => tab.tab_id);
+        expect(ids.sort()).toEqual([pages[0].tab_id, opened.tab_id].sort());
         await run('close', {tab_id: opened.tab_id});
 
         // 主动断开后单独验证授权范围，避免已有连接掩盖地址匹配错误。
@@ -503,8 +506,13 @@ test('工具栏连接、操作已有标签、打开新页、后台截图和断�
         expect(next.result.url).toBe(url + '-next');
         expect(next.result.snapshot).not.toContain(oldRef);
         await expect(run('click', {tab_id, ref: oldRef})).rejects.toThrow(/unavailable/);
-        await expect(run('navigate', {action: 'goto', tab_id, url: editor.url()})).rejects.toThrow(/编辑器站点/);
-        const {result: other} = await run('open', {url});
+        // 从编辑器打开同源首页，随后在新标签中访问与编辑器完全相同的地址。
+        const home = new URL('/', editor.url()).href;
+        const {result: other} = await run('open', {url: home});
+        const location = await run('evaluate', {tab_id: other.tab_id, code: 'location.href'});
+        expect(location.result.value).toBe(home);
+        await run('navigate', {action: 'goto', tab_id: other.tab_id, url: editor.url()});
+        await run('wait', {tab_id: other.tab_id, text: 'NodeWorker browser runtime test harness'});
         await run('tabs', {action: 'show', tab_id: other.tab_id});
         expect((await run('snapshot', other)).result.visible).toBe(true);
         expect((await run('snapshot', {tab_id})).result).toMatchObject({visible: false, url: url + '-next'});

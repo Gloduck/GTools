@@ -1,5 +1,5 @@
 ﻿# 仅检查脚本语法和内联系统 API 辅助代码的编译，不在非 Windows 系统执行命令。
-param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../public/local-executor/v1'), [string]$TestRoot = $PSScriptRoot)
+param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../../plugins/local-executor/powershell'), [string]$TestRoot = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
 foreach ($name in @('executor.ps1', 'bootstrap.ps1')) {
     $path = (Resolve-Path (Join-Path $ExecutorRoot $name)).ProviderPath

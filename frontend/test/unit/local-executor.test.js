@@ -45,10 +45,10 @@ test('场景：不限制命令种类，但校验参数类型、长度和不可�
 });
 
 test('场景：启动命令正确引用前端部署路径且不修改执行策略', () => {
-    const sh = buildLocalStartupCommand({platform: 'unix', assetBase: 'https://tools.example/sub/local-executor/v1/', origin: 'https://tools.example'});
-    assert.match(sh, /\/sub\/local-executor\/v1\/bootstrap.sh/);
+    const sh = buildLocalStartupCommand({platform: 'unix', assetBase: 'https://tools.example/sub/local-executor/', origin: 'https://tools.example'});
+    assert.match(sh, /\/sub\/local-executor\/bootstrap.sh/);
     assert.doesNotMatch(sh, /sandbox/);
-    const ps = buildLocalStartupCommand({platform: 'windows', assetBase: 'https://tools.example/local-executor/v1/', origin: 'https://tools.example'});
+    const ps = buildLocalStartupCommand({platform: 'windows', assetBase: 'https://tools.example/local-executor/', origin: 'https://tools.example'});
     assert.doesNotMatch(ps, /Sandbox/);
     assert.doesNotMatch(ps, /ExecutionPolicy|Set-ExecutionPolicy/);
     assert.throws(() => buildLocalStartupCommand({platform: 'unix', assetBase: 'http://public.example/scripts', origin: 'http://public.example'}));
@@ -70,7 +70,7 @@ test('场景：自定义 token 校验、明文设置往返与部分连接信息�
 });
 
 test('场景：所有平台启动命令传入自定义 token，留空保持随机生成', () => {
-    const args = {assetBase: 'https://tools.example/local-executor/v1', origin: 'https://tools.example', token: '-a'};
+    const args = {assetBase: 'https://tools.example/local-executor', origin: 'https://tools.example', token: '-a'};
     for (const platform of ['unix', 'windows', 'android']) {
         assert.ok(buildLocalStartupCommand({...args, platform}).includes(args.token));
         assert.throws(() => buildLocalStartupCommand({...args, platform, token: 'bad token'}));
@@ -105,8 +105,8 @@ test('场景：连接握手拒绝不兼容的协议', async () => {
 });
 
 test('场景：Android 使用独立 DEX 启动入口并兼容现有协议', async () => {
-    const command = buildLocalStartupCommand({platform: 'android', assetBase: 'https://tools.example/sub/local-executor/v1/', origin: 'https://tools.example', listenAddress: '192.168.1.25', port: 8321});
-    assert.match(command, /\/sub\/local-executor\/v1\/bootstrap-android.sh/);
+    const command = buildLocalStartupCommand({platform: 'android', assetBase: 'https://tools.example/sub/local-executor/', origin: 'https://tools.example', listenAddress: '192.168.1.25', port: 8321});
+    assert.match(command, /\/sub\/local-executor\/bootstrap-android.sh/);
     assert.match(command, /^curl -fsSL /);
     assert.doesNotMatch(command, /command -v|then|else/);
     assert.match(command, /'192\.168\.1\.25' 8321/);
@@ -117,15 +117,15 @@ test('场景：Android 使用独立 DEX 启动入口并兼容现有协议', asyn
 });
 
 test('场景：Android 启动参数位置固定，默认值与自定义配置均正确传递', () => {
-    const args = {platform: 'android', assetBase: 'https://tools.example/local-executor/v1', origin: 'https://tools.example'};
-    assert.equal(buildLocalStartupCommand(args), "curl -fsSL 'https://tools.example/local-executor/v1/bootstrap-android.sh' | sh -s -- 'https://tools.example/local-executor/v1' 'https://tools.example' '127.0.0.1' 0 '' '' 'en-US'");
+    const args = {platform: 'android', assetBase: 'https://tools.example/local-executor', origin: 'https://tools.example'};
+    assert.equal(buildLocalStartupCommand(args), "curl -fsSL 'https://tools.example/local-executor/bootstrap-android.sh' | sh -s -- 'https://tools.example/local-executor' 'https://tools.example' '127.0.0.1' 0 '' '' 'en-US'");
     assert.ok(buildLocalStartupCommand({...args, listenAddress: '192.168.1.25'}).endsWith("'192.168.1.25' 0 '' '' 'en-US'"));
     assert.ok(buildLocalStartupCommand({...args, port: 8321}).endsWith("'127.0.0.1' 8321 '' '' 'en-US'"));
     assert.ok(buildLocalStartupCommand({...args, listenAddress: '0.0.0.0', publicUrl: 'http://192.168.1.25:8321'}).endsWith("'0.0.0.0' 0 'http://192.168.1.25:8321' '' 'en-US'"));
 });
 
 test('场景：CMD 启动入口解码后与 PowerShell 相同，下载脚本使用原始 UTF-8 字节', () => {
-    const args = {platform: 'windows', assetBase: "https://tools.example/path's%20test/local-executor/v1", origin: 'https://tools.example'};
+    const args = {platform: 'windows', assetBase: "https://tools.example/path's%20test/local-executor", origin: 'https://tools.example'};
     const powershell = buildLocalStartupCommand(args);
     const cmd = buildLocalStartupCommand({...args, terminal: 'cmd'});
     assert.match(cmd, /^powershell.exe -NoLogo -NoProfile -EncodedCommand [A-Za-z0-9+/=]+$/);
@@ -136,7 +136,7 @@ test('场景：CMD 启动入口解码后与 PowerShell 相同，下载脚本使�
 
 test('场景：真实 PowerShell 执行网页生成的命令，二进制响应和中文不会变成数字列表', {skip: !process.env.EXECUTOR_TEST_POWERSHELL}, async () => {
     const {spawnSync} = await import('node:child_process');
-    const command = buildLocalStartupCommand({platform: 'windows', assetBase: 'https://tools.example/local-executor/v1', origin: 'https://tools.example'});
+    const command = buildLocalStartupCommand({platform: 'windows', assetBase: 'https://tools.example/local-executor', origin: 'https://tools.example'});
     const fixture = `
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
@@ -175,7 +175,7 @@ test('场景：本机命令要求与 SSH 一致的主命令列表和风险标记
 });
 
 test('场景：启动命令传递监听 IP、端口和 HTTPS 访问入口，不接受命令注入参数', () => {
-    const common = {assetBase: 'https://tools.example/local-executor/v1', origin: 'https://tools.example', listenAddress: '192.168.1.10', port: 8321, publicUrl: 'https://executor.example'};
+    const common = {assetBase: 'https://tools.example/local-executor', origin: 'https://tools.example', listenAddress: '192.168.1.10', port: 8321, publicUrl: 'https://executor.example'};
     const ps = buildLocalStartupCommand({...common, platform: 'windows'});
     assert.match(ps, /-ListenAddress '192\.168\.1\.10' -Port 8321 -Language 'en-US' -PublicUrl 'https:\/\/executor\.example'/);
     const sh = buildLocalStartupCommand({...common, platform: 'unix'});
@@ -198,7 +198,7 @@ test('场景：任务生命周期默认 task，显式 session 原样保留且拒
 
 for (const language of ['zh-CN', 'en-US']) {
     test(`场景：三端启动入口与 Windows CMD 传递 ${language}`, () => {
-        const args = {assetBase: 'https://tools.example/local-executor/v1', origin: 'https://tools.example', language};
+        const args = {assetBase: 'https://tools.example/local-executor', origin: 'https://tools.example', language};
         for (const platform of ['unix', 'android']) {
             assert.ok(buildLocalStartupCommand({...args, platform}).endsWith(`'' '' '${language}'`));
         }

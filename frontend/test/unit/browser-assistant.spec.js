@@ -31,7 +31,7 @@ test('取消截图后丢弃迟到的图片', async ({page}) => {
 });
 
 async function launchExtension(request, directory, toolbar = false, locale = 'zh-CN') {
-    const files = unzipSync(await (await request.get('/browser-extension.zip')).body());
+    const files = unzipSync(await (await request.get('/browser-extension/browser-extension.zip')).body());
     for (const [name, data] of Object.entries(files)) {
         const file = join(directory, name);
         await mkdir(dirname(file), {recursive: true});
@@ -333,6 +333,7 @@ test('PWA 在 AI 顶栏连接浏览器、查看 AI 打开的网页，断开后�
         await editor.locator('.activity-button .codicon-sparkle').click();
         await expectDisconnected();
         await status.click();
+        await expect(dialog.locator('.browser-extension-download')).toHaveAttribute('href', '/browser-extension/browser-extension.zip');
         const first = await connect();
         await expect(status).toHaveClass(/browser-status-connecting/);
         await dialog.getByRole('button', {name: '取消'}).click();

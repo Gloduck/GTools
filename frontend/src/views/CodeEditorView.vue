@@ -1525,7 +1525,7 @@ const previewUrlSuffix = ref("");
 const previewType = ref("");
 const dirtyRevision = ref(0);
 const activeView = ref("explorer");
-const browserExtensionUrl = window.gtoolsBrowserConnect ? "" : `${import.meta.env.BASE_URL}browser-extension.zip`;
+const browserExtensionUrl = window.gtoolsBrowserConnect ? "" : `${import.meta.env.BASE_URL}browser-extension/browser-extension.zip`;
 const browserConnection = shallowRef(null);
 const browserConnecting = ref(false);
 const browserConnectionStatus = computed(() => browserConnection.value ? "connected" : browserConnecting.value ? "connecting" : "disconnected");
@@ -1609,7 +1609,7 @@ const localStartup = computed(() => {
   try {
     if (['0.0.0.0', '::'].includes(localDialog.listenAddress.trim())) throw new Error(tr('local.specificAddress'));
     return { command: buildLocalStartupCommand({ language: getCurrentLocale(), platform: localDialog.platform, terminal: localDialog.terminal, token: localDialog.token, origin: location.origin, listenAddress: localDialog.listenAddress, port: localDialog.port,
-      assetBase: new URL(`${import.meta.env.BASE_URL}local-executor/v1/`, location.origin).href }), error: '' };
+      assetBase: new URL(`${import.meta.env.BASE_URL}local-executor/`, location.origin).href }), error: '' };
   } catch (error) { return { command: '', error: error.message }; }
 });
 watch(() => [localDialog.platform, localDialog.terminal, localDialog.listenAddress, localDialog.port, localDialog.token, getCurrentLocale()], () => { localDialog.copied = false; });

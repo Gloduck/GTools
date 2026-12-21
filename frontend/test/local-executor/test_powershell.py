@@ -13,7 +13,7 @@ import time
 import unittest
 
 POWERSHELL = os.environ.get('EXECUTOR_TEST_POWERSHELL') or shutil.which('powershell') or shutil.which('pwsh')
-SOURCE = Path(__file__).resolve().parents[2] / 'public/local-executor/v1/executor.ps1'
+SOURCE = Path(__file__).resolve().parents[3] / 'plugins/local-executor/powershell/executor.ps1'
 ORIGIN = 'https://tools.example.test'
 
 

@@ -11,8 +11,8 @@ import unittest
 
 
 POWERSHELL = os.environ.get('EXECUTOR_TEST_POWERSHELL') or shutil.which('powershell') or shutil.which('pwsh')
-ROOT = Path(__file__).resolve().parents[2] / 'public/local-executor/v1'
-spec = importlib.util.spec_from_file_location('executor_output', ROOT / 'executor.py')
+ROOT = Path(__file__).resolve().parents[3] / 'plugins/local-executor'
+spec = importlib.util.spec_from_file_location('executor_output', ROOT / 'python/executor.py')
 executor = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(executor)
 
@@ -40,7 +40,7 @@ ConvertTo-Json -InputObject ($functions -join "`n") -Compress
 """
         result = subprocess.run(
             [POWERSHELL, '-NoLogo', '-NoProfile', '-NonInteractive', '-Command', source],
-            env={**os.environ, 'EXECUTOR_TEST_EXECUTOR_PS1': str(ROOT / 'executor.ps1')},
+            env={**os.environ, 'EXECUTOR_TEST_EXECUTOR_PS1': str(ROOT / 'powershell/executor.ps1')},
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
         if result.returncode:
             raise RuntimeError('加载命令包装函数失败：' + result.stderr.decode('utf-8', errors='replace'))

@@ -1,8 +1,9 @@
 ﻿# Windows 原生回归测试：仅需系统 PowerShell；可选指定已有 Python，同时检查 Python 执行端。
 param(
-    [string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../public/local-executor/v1'),
+    [string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../../plugins/local-executor/powershell'),
     [string]$PythonPath = '',
-    [string]$TestRoot = $PSScriptRoot
+    [string]$TestRoot = $PSScriptRoot,
+    [string]$PythonRoot = (Join-Path $PSScriptRoot '../../../plugins/local-executor/python')
 )
 $ErrorActionPreference = 'Stop'
 if ($env:OS -ne 'Windows_NT') { throw '此测试需要真实 Windows；其他系统请运行 check-powershell.ps1 和 test-download.ps1。' }
@@ -68,7 +69,7 @@ try {
             $start.Arguments = '-NoLogo -NoProfile -EncodedCommand '+[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($source))
         } else {
             $start.FileName = $PythonPath
-            $start.Arguments = '-B -u "'+(Join-Path $ExecutorRoot 'executor.py')+'" --origin '+$origin
+            $start.Arguments = '-B -u "'+(Join-Path $PythonRoot 'executor.py')+'" --origin '+$origin
         }
         $process.StartInfo = $start
         $started = $false

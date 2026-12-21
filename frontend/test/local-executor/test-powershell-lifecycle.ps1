@@ -1,5 +1,5 @@
 ﻿# 只验证托管输出采集与日志生命周期；使用模拟流，不调用 Windows 作业对象或进程 API。
-param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../public/local-executor/v1'))
+param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../../plugins/local-executor/powershell'))
 $ErrorActionPreference = 'Stop'
 $tokens = $null
 $errors = $null

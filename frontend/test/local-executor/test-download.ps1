@@ -1,5 +1,5 @@
 ﻿# 使用内存响应复现二进制 MIME，不访问公网，也不安装运行环境。
-param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../public/local-executor/v1'))
+param([string]$ExecutorRoot = (Join-Path $PSScriptRoot '../../../plugins/local-executor/powershell'))
 $ErrorActionPreference = 'Stop'
 $bootstrap = [scriptblock]::Create([IO.File]::ReadAllText((Join-Path $ExecutorRoot 'bootstrap.ps1')))
 $runtimes = @('python')
@@ -46,7 +46,7 @@ foreach ($runtime in $runtimes) {
                 $response = if ($responseVersion -eq 5) { @{ResponseUri=[Uri]$Uri} } else { @{RequestMessage=@{RequestUri=[Uri]$Uri}} }
                 [pscustomobject]@{Content=$bytes; RawContentStream=[IO.MemoryStream]::new($bytes); BaseResponse=[pscustomobject]$response}
             }
-            $output = & $bootstrap -BaseUrl 'https://example.test/local-executor/v1' -Origin 'https://example.test' -ListenAddress '192.168.1.25' -Port 8321 -PublicUrl 'https://executor.example' -Token $tokenCase -Language 'zh-CN'
+            $output = & $bootstrap -BaseUrl 'https://example.test/local-executor' -Origin 'https://example.test' -ListenAddress '192.168.1.25' -Port 8321 -PublicUrl 'https://executor.example' -Token $tokenCase -Language 'zh-CN'
             if (-not $script:downloaded) { throw '未下载执行器' }
             if ($runtime -eq 'powershell' -and $output -cne '中文下载成功') { throw 'PowerShell 下载解析失败' }
             if ($runtime -eq 'python' -and (-not $script:executed -or (Test-Path -LiteralPath $script:downloadPath))) { throw 'Python 下载执行或临时目录清理失败' }
@@ -68,7 +68,7 @@ if ($env:OS -eq 'Windows_NT') {
             }
         }
         $rejected = $false
-        try { & $bootstrap -BaseUrl 'https://example.test/local-executor/v1' -Origin 'https://example.test' }
+        try { & $bootstrap -BaseUrl 'https://example.test/local-executor' -Origin 'https://example.test' }
         catch {
             if ($_.Exception.Message -ne 'PowerShell executor exited with code 7.') { throw }
             $rejected = $true
@@ -88,7 +88,7 @@ foreach ($invalidToken in @("x`n", "x`r`n", 'x ', 'x+', 'x/', 'x中')) {
             $rejected = $false
             try {
                 if ($entry -eq 'bootstrap') {
-                    & $bootstrap -BaseUrl 'https://example.test/local-executor/v1' -Origin 'https://example.test' -Token $invalidToken
+                    & $bootstrap -BaseUrl 'https://example.test/local-executor' -Origin 'https://example.test' -Token $invalidToken
                 } else {
                     & $executor -Origin 'https://example.test' -Token $invalidToken
                 }

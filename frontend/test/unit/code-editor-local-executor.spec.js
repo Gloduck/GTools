@@ -7,7 +7,7 @@ let service;
 let connection;
 const requests = [];
 let terminalOutput = '';
-const script = fileURLToPath(new URL('../../public/local-executor/v1/executor.py', import.meta.url));
+const script = fileURLToPath(new URL('../../public/local-executor/executor.py', import.meta.url));
 
 test.beforeAll(async () => {
     service = spawn('python3', ['-B', script, '--origin', 'http://127.0.0.1:4174', '--language', 'zh-CN'], {stdio: ['ignore', 'pipe', 'pipe']});

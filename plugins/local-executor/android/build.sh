@@ -3,25 +3,21 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SOURCE_DIR="${SCRIPT_DIR}/src/main/java"
 TEST_DIR="${SCRIPT_DIR}/test/java"
 OUTPUT_DIR="${SCRIPT_DIR}/build"
 RUN_TESTS=false
-PUBLISH=false
 
 usage() {
   cat <<'EOF'
-Usage: bash plugins/android-local-executor/build.sh [--test] [--publish] [--output-dir DIR]
+Usage: bash plugins/local-executor/android/build.sh [--test] [--output-dir DIR]
   --test         Run shared JVM tests and build a separate device-test DEX; no device tools required
-  --publish      Copy runtime DEX, checksum, launcher and license into frontend public assets
-  --output-dir   Artifact directory (default: plugins/android-local-executor/build)
+  --output-dir   Artifact directory (default: plugins/local-executor/android/build)
 EOF
 }
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --test) RUN_TESTS=true; shift ;;
-    --publish) PUBLISH=true; shift ;;
     --output-dir) [[ $# -ge 2 ]] || { usage >&2; exit 1; }; OUTPUT_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; exit 1 ;;
@@ -41,6 +37,12 @@ download() {
   curl --fail --location --silent --show-error --proto '=https' --tlsv1.2 --retry 2 --max-time 180 "$url" -o "${BUILD_TMP}/${name}"
   printf '%s  %s\n' "$checksum" "${BUILD_TMP}/${name}" | sha256sum --check --status
 }
+# Git Bash 启动 Windows 版 Java 时需要使用分号分隔类路径。
+classpath_separator=:
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) classpath_separator=';' ;;
+esac
+
 # 固定版本与摘要，避免构建时隐式升级；仅提取 Java 编译所需文件，不安装完整 SDK。
 download build-tools.zip https://dl.google.com/android/repository/build-tools_r36_linux.zip 5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b
 download platform.zip https://dl.google.com/android/repository/platform-36_r02.zip 37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e
@@ -51,7 +53,7 @@ mv "${BUILD_TMP}/android-36/android.jar" "${BUILD_TMP}/android.jar"
 mkdir -p "${BUILD_TMP}/classes" "${BUILD_TMP}/dex"
 mapfile -d '' SOURCES < <(find "$SOURCE_DIR" -name '*.java' -print0)
 javac -J-Xmx256m -encoding UTF-8 --release 8 \
-  -cp "${BUILD_TMP}/android.jar:${BUILD_TMP}/nanohttpd.jar" -d "${BUILD_TMP}/classes" "${SOURCES[@]}"
+  -cp "${BUILD_TMP}/android.jar${classpath_separator}${BUILD_TMP}/nanohttpd.jar" -d "${BUILD_TMP}/classes" "${SOURCES[@]}"
 jar cf "${BUILD_TMP}/executor.jar" -C "${BUILD_TMP}/classes" .
 java -Xmx512m -cp "${BUILD_TMP}/d8.jar" com.android.tools.r8.D8 --release --min-api 26 \
   --lib "${BUILD_TMP}/android.jar" --output "${BUILD_TMP}/dex" "${BUILD_TMP}/executor.jar" "${BUILD_TMP}/nanohttpd.jar"
@@ -62,9 +64,9 @@ if [[ "$RUN_TESTS" == true ]]; then
   mkdir -p "${BUILD_TMP}/test-classes" "${BUILD_TMP}/test-dex"
   mapfile -d '' TEST_SOURCES < <(find "$TEST_DIR" -name '*.java' -print0)
   javac -J-Xmx256m -encoding UTF-8 --release 8 \
-    -cp "${BUILD_TMP}/android.jar:${BUILD_TMP}/executor.jar:${BUILD_TMP}/nanohttpd.jar" -d "${BUILD_TMP}/test-classes" "${TEST_SOURCES[@]}"
+    -cp "${BUILD_TMP}/android.jar${classpath_separator}${BUILD_TMP}/executor.jar${classpath_separator}${BUILD_TMP}/nanohttpd.jar" -d "${BUILD_TMP}/test-classes" "${TEST_SOURCES[@]}"
   jar cf "${BUILD_TMP}/tests.jar" -C "${BUILD_TMP}/test-classes" .
-  java -Xmx256m -cp "${BUILD_TMP}/tests.jar:${BUILD_TMP}/executor.jar:${BUILD_TMP}/nanohttpd.jar:${BUILD_TMP}/json.jar" dev.executor.test.ExecutorTests "$BUILD_TMP"
+  java -Xmx256m -cp "${BUILD_TMP}/tests.jar${classpath_separator}${BUILD_TMP}/executor.jar${classpath_separator}${BUILD_TMP}/nanohttpd.jar${classpath_separator}${BUILD_TMP}/json.jar" dev.executor.test.ExecutorTests "$BUILD_TMP"
   java -Xmx512m -cp "${BUILD_TMP}/d8.jar" com.android.tools.r8.D8 --release --min-api 26 \
     --lib "${BUILD_TMP}/android.jar" --output "${BUILD_TMP}/test-dex" \
     "${BUILD_TMP}/executor.jar" "${BUILD_TMP}/nanohttpd.jar" "${BUILD_TMP}/tests.jar"
@@ -77,8 +79,5 @@ cp "${SCRIPT_DIR}/NOTICE.txt" "${OUTPUT_DIR}/executor.NOTICE.txt"
 cp "${SCRIPT_DIR}/bootstrap.sh" "${OUTPUT_DIR}/bootstrap-android.sh"
 (cd "$OUTPUT_DIR" && sha256sum executor.dex > executor.dex.sha256)
 if [[ "$RUN_TESTS" == true ]]; then cp "${BUILD_TMP}/test-dex/classes.dex" "${OUTPUT_DIR}/executor-tests.dex"; fi
-if [[ "$PUBLISH" == true ]]; then
-  cp "${OUTPUT_DIR}/executor.dex" "${OUTPUT_DIR}/executor.dex.sha256" "${OUTPUT_DIR}/executor.NOTICE.txt" "${OUTPUT_DIR}/bootstrap-android.sh" "${PROJECT_ROOT}/frontend/public/local-executor/v1/"
-fi
 printf 'Built: %s/executor.dex (%s bytes)\n' "$OUTPUT_DIR" "$(wc -c < "${OUTPUT_DIR}/executor.dex")"
 if [[ "$RUN_TESTS" == true ]]; then printf 'Device tests: %s/executor-tests.dex (not published)\n' "$OUTPUT_DIR"; fi

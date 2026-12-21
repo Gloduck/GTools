@@ -15,7 +15,7 @@ import time
 import unittest
 import uuid
 
-SOURCE = Path(__file__).resolve().parents[2] / 'public/local-executor/v1/executor.py'
+SOURCE = Path(__file__).resolve().parents[3] / 'plugins/local-executor/python/executor.py'
 spec = importlib.util.spec_from_file_location('local_executor', SOURCE)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)

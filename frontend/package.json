@@ -4,7 +4,9 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
+    "predev": "node ../script/build_plugins.mjs",
     "dev": "vite",
+    "prebuild": "node ../script/build_plugins.mjs",
     "build": "vite build",
     "preview": "vite preview",
     "test": "node test/run-tests.mjs"

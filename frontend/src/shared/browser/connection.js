@@ -1,4 +1,10 @@
+import {sha256} from '@noble/hashes/sha2.js';
+import {key} from '../../../../plugins/browser-extension/src/manifest.json';
 import {t} from '../../i18n/index.js';
+
+// Chrome 将扩展公钥摘要的前 16 字节按半字节映射到 a–p。
+const extensionId = Array.from(sha256(Uint8Array.from(atob(key), c => c.charCodeAt(0))).subarray(0, 16),
+    byte => String.fromCharCode(97 + (byte >> 4), 97 + (byte & 15))).join('');
 
 const unavailable = () => Error(t('codeEditor.settings.browserUnavailable'));
 const disconnected = () => Error(t('codeEditor.settings.browserDisconnected'));
@@ -27,7 +33,7 @@ export async function connectExtension(interactive = false) {
 
     function send(message) {
         return new Promise((resolve, reject) => {
-            const reply = runtime.sendMessage(__GTOOLS_BROWSER_EXTENSION_ID__, message);
+            const reply = runtime.sendMessage(extensionId, message);
             pending.add(reject);
             reply.then(resolve, reject).finally(() => pending.delete(reject));
         });
@@ -51,7 +57,7 @@ export async function connectExtension(interactive = false) {
     // MV3 后台休眠会断开通知端口，不代表撤销授权。下次聚焦或操作时再订阅。
     function listen() {
         if (port || window.gtoolsBrowser !== call) return;
-        const listener = runtime.connect(__GTOOLS_BROWSER_EXTENSION_ID__, {name: 'gtools-browser'});
+        const listener = runtime.connect(extensionId, {name: 'gtools-browser'});
         port = listener;
         listener.onMessage.addListener(message => {
             if (port === listener && message.connected === false) close();

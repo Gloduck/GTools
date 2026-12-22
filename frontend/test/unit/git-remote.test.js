@@ -6,24 +6,29 @@ import test from 'node:test';
 import {FileSystem} from '../../src/shared/file-system/file-system.js';
 import {MemoryProvider} from '../../src/shared/file-system/providers/memory-provider.js';
 import {openGitRepository} from '../../src/shared/git.js';
-import {createGitTransport, gitCredentialHost, gitHttpsUrl} from '../../src/shared/git-remote.js';
+import {createGitTransport, gitCredentialHost, gitHttpUrl} from '../../src/shared/git-remote.js';
 import {gitHttpFixture, ssh, url} from '../git-http-fixture.js';
 
 const credential = {host: 'git.example', username: 'alice', token: 'test-token'};
 const author = {name: 'Test', email: 'test@example.invalid'};
 
-test('自动转换常见 SSH 地址，拒绝非标准 SSH 端口和带凭据的 HTTPS 地址', () => {
-    assert.equal(gitHttpsUrl(ssh), url);
-    assert.equal(gitHttpsUrl('ssh://git@git.example/team/project.git'), url);
-    assert.equal(gitHttpsUrl(url), url);
-    assert.equal(gitHttpsUrl('ssh://git@git.example:22/team/project.git'), url);
-    for (const invalid of ['ssh://git@git.example:2222/team/project.git', 'http://git.example/project.git', 'https://user:secret@git.example/project.git', 'file:///repo']) {
-        assert.equal(gitHttpsUrl(invalid), '');
+test('保留 HTTP 和 HTTPS，自动转换常见 SSH 地址，拒绝非标准 SSH 端口和内嵌凭据', () => {
+    assert.equal(gitHttpUrl(ssh), url);
+    assert.equal(gitHttpUrl('ssh://git@git.example/team/project.git'), url);
+    assert.equal(gitHttpUrl(url), url);
+    assert.equal(gitHttpUrl('ssh://git@git.example:22/team/project.git'), url);
+    const plain = 'http://git.example:8080/team/project.git';
+    assert.equal(gitHttpUrl(plain + '/'), plain);
+    assert.equal(createGitTransport({url: plain}).onAuth(), undefined);
+    for (const invalid of ['ssh://git@git.example:2222/team/project.git', 'http://user@git.example/project.git', 'https://user:secret@git.example/project.git', 'file:///repo']) {
+        assert.equal(gitHttpUrl(invalid), '');
     }
 });
 
 test('凭据只用于指定主机和端口，代理请求禁止重定向或携带浏览器 Cookie', async () => {
     assert.equal(gitCredentialHost(' Git.Example:8443 '), 'git.example:8443');
+    assert.equal(gitCredentialHost('git.example:80', 'http:'), 'git.example');
+    assert.equal(gitCredentialHost('git.example:443', 'http:'), 'git.example:443');
     assert.equal(gitCredentialHost('git.example/path'), '');
     for (const host of ['git.example:8443', 'other.git.example']) {
         const transport = createGitTransport({url, credential: {...credential, host}});
@@ -48,10 +53,11 @@ test('凭据只用于指定主机和端口，代理请求禁止重定向或携�
     assert.ok(!request.url.includes(credential.token));
 });
 
-async function repository(t, backendUrl = '') {
+async function repository(t, backendUrl = '', remote = ssh) {
     const dir = await mkdtemp(join(tmpdir(), 'gtools-remote-'));
     t.after(() => rm(dir, {recursive: true, force: true}));
-    const {files, git, base, advance, fetch: serve} = await gitHttpFixture(dir);
+    const endpoint = gitHttpUrl(remote);
+    const {files, git, base, advance, fetch: serve} = await gitHttpFixture(dir, {remote, endpoint});
     const disk = new FileSystem({provider: new MemoryProvider()});
     for (const [path, data] of Object.entries(files)) {
         await disk.writeBlob(path, new Blob([Buffer.from(data, 'base64')]), {createParents: true});
@@ -65,7 +71,7 @@ async function repository(t, backendUrl = '') {
         const proxy = new URL(request.url);
         assert.equal(proxy.origin, backendUrl);
         assert.ok(proxy.pathname.startsWith('/api/requestProxy/'));
-        assert.equal(proxy.searchParams.get('X-Proxy-Host'), 'https://git.example');
+        assert.equal(proxy.searchParams.get('X-Proxy-Host'), new URL(endpoint).origin);
         const target = new URL(proxy.pathname.slice('/api/requestProxy'.length), proxy.searchParams.get('X-Proxy-Host'));
         if (proxy.searchParams.has('service')) target.searchParams.set('service', proxy.searchParams.get('service'));
         const body = request.method === 'POST' ? Buffer.from(await request.arrayBuffer()) : null;
@@ -73,7 +79,7 @@ async function repository(t, backendUrl = '') {
         return serve(new Request(target, {method: request.method, headers: request.headers, body}));
     }
     const progress = [];
-    const options = {...createGitTransport({url: gitHttpsUrl(ssh), credential, fetch, backendUrl}), remote: 'origin', branch: 'main',
+    const options = {...createGitTransport({url: endpoint, credential, fetch, backendUrl}), remote: 'origin', branch: 'main',
         onProgress: event => progress.push(event)};
     const repo = await openGitRepository(disk);
     async function localCommit() {
@@ -83,6 +89,16 @@ async function repository(t, backendUrl = '') {
     }
     return {repo, disk, dir, git, base, options, advance, localCommit, progress};
 }
+
+test('通过 HTTP 后端认证、抓取和推送 HTTP 仓库，保持仓库原地址', async t => {
+    const remote = 'http://git.example/team/project.git';
+    const {repo, git, options, localCommit} = await repository(t, 'http://proxy.example:8080', remote);
+    await repo.fetch(options);
+    const local = await localCommit();
+    await repo.push(await repo.status(), options);
+    assert.equal(git('rev-parse', 'main'), local);
+    assert.equal((await repo.remoteStatus()).remotes[0].url, remote);
+});
 
 test('抓取远程分支并查看未推送提交和差异，新建分支不切换，普通推送保持配置不变', async t => {
     const {repo, disk, git, options, base, localCommit, progress} = await repository(t, 'https://proxy.example');

@@ -344,6 +344,14 @@ test('Cookie 仅返回元数据，按当前网页和路径增删改查', async (
         ]);
         for (const item of saved) expect(item).toMatchObject({domain: 'shop.example.test', path: '/', secure: true, httpOnly: true});
 
+        const plain = 'http://store.example.test:8080/cart';
+        await page.route(plain, route => route.fulfill({body: '<title>Store</title>'}));
+        await page.goto(plain);
+        expect((await importHeader()).imported).toBe(3);
+        const plainCookies = await context.cookies(plain);
+        expect(plainCookies).toHaveLength(3);
+        for (const item of plainCookies) expect(item).toMatchObject({domain: 'store.example.test', path: '/', secure: false, httpOnly: true});
+
         const nextSite = 'https://next.example.test/';
         await page.route(nextSite, route => route.fulfill({body: '<title>Next</title>'}));
         await editor.exposeFunction('navigateBeforeWrite', async () => {

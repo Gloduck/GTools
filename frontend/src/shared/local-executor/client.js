@@ -101,7 +101,7 @@ export function normalizeLocalCommand({command, cwd = '', reason, shell = '', li
 export function buildLocalStartupCommand({platform, assetBase, origin, terminal = 'powershell', token = '', listenAddress = '127.0.0.1', port = 0, publicUrl = '', language = 'en-US'}) {
     if (!['zh-CN', 'en-US'].includes(language)) throw new Error('Language must be zh-CN or en-US');
     const base = new URL(assetBase);
-    if (base.protocol !== 'https:' && !(base.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(base.hostname))) throw new Error('Serve startup scripts over HTTPS (or localhost for development)');
+    if (!['http:', 'https:'].includes(base.protocol)) throw new Error('Startup scripts require an HTTP or HTTPS URL');
     const listen = normalizeExecutorListenAddress(listenAddress);
     if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw new Error('Port must be an integer from 0 to 65535');
     const advertised = publicUrl ? normalizeExecutorUrl(publicUrl) : '';

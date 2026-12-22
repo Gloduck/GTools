@@ -6,7 +6,7 @@ import {join} from 'node:path';
 export const ssh = 'git@git.example:team/project.git';
 export const url = 'https://git.example/team/project.git';
 
-export async function gitHttpFixture(dir) {
+export async function gitHttpFixture(dir, {remote = ssh, endpoint = url} = {}) {
     // 测试只能读写临时仓库，避免继承外部的仓库路径及 Git 配置。
     const inherited = Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'));
     const env = {...Object.fromEntries(inherited), GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(dir, 'empty-config')};
@@ -14,7 +14,7 @@ export async function gitHttpFixture(dir) {
         {encoding: 'utf8', env}).trim();
     git('init', '-q', '-b', 'main', '--object-format=sha1');
     git('config', 'receive.denyCurrentBranch', 'updateInstead');
-    git('remote', 'add', 'origin', ssh);
+    git('remote', 'add', 'origin', remote);
     await writeFile(join(dir, 'a.txt'), 'base');
     await writeFile(join(dir, '.gitignore'), '*.tmp\n');
     git('add', '.');
@@ -30,11 +30,11 @@ export async function gitHttpFixture(dir) {
     // 直接调用本机 CGI，覆盖 Git 协议和二进制包传输，不启动服务器。
     async function fetch(request) {
         const target = new URL(request.url);
-        assert.ok(request.url.startsWith(url + '/'));
+        assert.ok(request.url.startsWith(endpoint + '/'));
         const body = Buffer.from(await request.arrayBuffer());
         const output = execFileSync('git', ['http-backend'], {cwd: dir, input: body, env: {
             ...env, GIT_PROJECT_ROOT: dir, GIT_HTTP_EXPORT_ALL: '1', REMOTE_USER: 'alice',
-            PATH_INFO: '/.git' + target.pathname.slice(new URL(url).pathname.length), QUERY_STRING: target.search.slice(1),
+            PATH_INFO: '/.git' + target.pathname.slice(new URL(endpoint).pathname.length), QUERY_STRING: target.search.slice(1),
             REQUEST_METHOD: request.method, CONTENT_TYPE: request.headers.get('Content-Type') || '', CONTENT_LENGTH: String(body.length),
         }});
         const split = output.indexOf('\r\n\r\n');

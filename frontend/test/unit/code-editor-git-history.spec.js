@@ -456,7 +456,7 @@ test('拉取同步已打开的文件和磁盘比较标签，未保存草稿阻�
 });
 
 test('启用跨域转发时，仅推送确认框隐藏代理信息', async ({page}) => {
-    const proxy = 'https://proxy.example';
+    const proxy = 'http://proxy.example:8080';
     await page.addInitScript(baseUrl => localStorage.setItem('browser-code-editor-settings', JSON.stringify({
         backend: {enabled: true, baseUrl},
         git: {credentials: [{host: 'git.example', token: 'test-token'}]},

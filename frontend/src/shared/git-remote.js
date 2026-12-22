@@ -1,7 +1,11 @@
 import { RequestProxy } from './request-proxy.js';
 
+function isHttpRemote(url) {
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password;
+}
+
 // 仅为网络请求转换常见 SSH 地址，不修改仓库配置。
-export function gitHttpsUrl(raw) {
+export function gitHttpUrl(raw) {
     let value = (raw || '').trim();
     if (!value || /[\\?#\s]/.test(value)) return '';
     if (!value.includes('://')) {
@@ -11,22 +15,22 @@ export function gitHttpsUrl(raw) {
     }
     try {
         const url = new URL(value);
-        if (url.password || url.pathname === '/') return '';
-        if (url.protocol === 'ssh:' && (!url.port || url.port === '22')) {
+        if (url.pathname === '/') return '';
+        if (url.protocol === 'ssh:' && !url.password && (!url.port || url.port === '22')) {
             return new URL('https://' + url.hostname + url.pathname).href.replace(/\/+$/, '');
         }
-        if (url.protocol !== 'https:' || url.username) return '';
+        if (!isHttpRemote(url)) return '';
         return url.href.replace(/\/+$/, '');
     } catch {
         return '';
     }
 }
 
-export function gitCredentialHost(value) {
+export function gitCredentialHost(value, protocol = 'https:') {
     const host = value.trim().toLowerCase();
     if (!host || /[\\/?#@\s]/.test(host)) return '';
     try {
-        return new URL('https://' + host).host;
+        return new URL(protocol + '//' + host).host;
     } catch {
         return '';
     }
@@ -36,7 +40,7 @@ export function createGitTransport({ url, backendUrl = '', credential, fetch, si
     const target = new URL(url);
     const proxy = new RequestProxy(backendUrl, { fetch });
     const invalid = () => Object.assign(new Error('Invalid Git remote'), { gitReason: 'invalidRemote' });
-    if (target.protocol !== 'https:' || target.username || target.password) throw invalid();
+    if (!isHttpRemote(target)) throw invalid();
     const auth = credential?.host === target.host && credential.token
         ? { username: credential.username || 'git', password: credential.token } : null;
 

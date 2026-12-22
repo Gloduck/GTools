@@ -4,7 +4,7 @@ import {commit, currentBranch, fetch as gitFetch, getConfig, getConfigAll, hashB
 import picomatch from 'picomatch/posix.js';
 import {FileNotDirectoryError} from './file-system/file-system-errors.js';
 import {getParentFilePath, normalizeFilePath} from './file-utils.js';
-import {gitHttpsUrl} from './git-remote.js';
+import {gitHttpUrl} from './git-remote.js';
 
 // Git metadata and working-tree ignore files are the only paths this adapter reads.
 function gitPath(path) {
@@ -774,7 +774,7 @@ async function configSnapshot(options, disk) {
         const remote = {name, url: remoteUrl(urls[0]), pushurl: remoteUrl(pushUrls[0])};
         // 获取只用第一个地址。推送要么明确指向一个地址，要么停止，不能误发或只更新部分仓库。
         if ((pushUrls.length || urls.length) > 1) remote.pushIssue = 'multiplePushUrls';
-        else if (!gitHttpsUrl(pushUrls.length ? remote.pushurl : remote.url)) remote.pushIssue = 'invalidRemote';
+        else if (!gitHttpUrl(pushUrls.length ? remote.pushurl : remote.url)) remote.pushIssue = 'invalidRemote';
         return remote;
     }));
     return {config, version, remotes};
@@ -995,7 +995,7 @@ async function transfer(options, disk, args, pushState) {
     if (pushState && config.pushIssue) throw gitWriteError(config.pushIssue);
     const sourceUrl = (pushState && config.pushurl) || config.url;
     if (args.sourceUrl !== undefined && args.sourceUrl !== sourceUrl) throw gitWriteError('stateChanged');
-    const url = gitHttpsUrl(sourceUrl);
+    const url = gitHttpUrl(sourceUrl);
     if (!url) throw gitWriteError('invalidRemote');
     if (args.url && args.url !== url) throw gitWriteError('stateChanged');
     const head = await repositoryHead(options, disk, signal);

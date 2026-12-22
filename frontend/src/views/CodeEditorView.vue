@@ -1271,7 +1271,7 @@ import { NetworkLimit } from "@/shared/network-limit.js";
 import { enableEditorPwa } from "@/shared/pwa-install.js";
 import { downloadDirectory, downloadFile } from "@/shared/file-downloader.js";
 import { RequestProxy } from "@/shared/request-proxy.js";
-import { createGitTransport, gitCredentialHost, gitHttpsUrl } from "@/shared/git-remote.js";
+import { createGitTransport, gitCredentialHost, gitHttpUrl } from "@/shared/git-remote.js";
 import { AiCredentialStore } from "@/shared/ai-credential-store.js";
 import { currentLocale, setLocale, t, translateErrorMessage } from "@/i18n/index.js";
 import { codeEditorMessages } from "@/i18n/messages/code-editor.js";
@@ -3571,9 +3571,9 @@ function toggleUnpushed() {
   void loadGitCommits();
 }
 
-function validGitHost(credential) {
-  const host = gitCredentialHost(credential.host);
-  return host && settings.git.credentials.filter(item => gitCredentialHost(item.host) === host).length === 1;
+function validGitHost(credential, protocol) {
+  const host = gitCredentialHost(credential.host, protocol);
+  return host && settings.git.credentials.filter(item => gitCredentialHost(item.host, protocol) === host).length === 1;
 }
 
 function addGitCredential() {
@@ -3642,16 +3642,13 @@ async function syncGit(kind) {
   const remote = kind === "push" ? sync.pushRemote : sync.remote;
   const branch = kind === "push" ? sync.pushBranch : sync.branch;
   const sourceUrl = kind === "push" ? sync.pushUrl : gitRemote.value.url;
-  const url = gitHttpsUrl(sourceUrl);
+  const url = gitHttpUrl(sourceUrl);
   const synced = await runGitWrite(kind, [], async (_, state, onProgress) => {
     if (!url) throw new Error(tr("git.invalidRemote"));
-    const { host } = new URL(url);
-    const credential = settings.git.credentials.find(item => gitCredentialHost(item.host) === host);
-    if (credential && !validGitHost(credential)) throw new Error(tr("git.invalidHost"));
+    const { host, protocol } = new URL(url);
+    const credential = settings.git.credentials.find(item => gitCredentialHost(item.host, protocol) === host);
+    if (credential && !validGitHost(credential, protocol)) throw new Error(tr("git.invalidHost"));
     const backendUrl = isBackendEnabled() ? getBackendBaseUrl() : "";
-    if (backendUrl && credential?.token && new URL(backendUrl).protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(new URL(backendUrl).hostname)) {
-      throw new Error(tr("git.secureBackend"));
-    }
     if (kind === "push" || (credential?.token && backendUrl && new URL(backendUrl).origin !== location.origin)) {
       onProgress({ phase: "confirmRemote" });
       const destination = kind === "push" ? tr("git.pushTarget", { from: gitCommitTarget.value, branch }) : tr("git." + kind);

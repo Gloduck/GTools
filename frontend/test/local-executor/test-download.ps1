@@ -46,7 +46,8 @@ foreach ($runtime in $runtimes) {
                 $response = if ($responseVersion -eq 5) { @{ResponseUri=[Uri]$Uri} } else { @{RequestMessage=@{RequestUri=[Uri]$Uri}} }
                 [pscustomobject]@{Content=$bytes; RawContentStream=[IO.MemoryStream]::new($bytes); BaseResponse=[pscustomobject]$response}
             }
-            $output = & $bootstrap -BaseUrl 'https://example.test/local-executor' -Origin 'https://example.test' -ListenAddress '192.168.1.25' -Port 8321 -PublicUrl 'https://executor.example' -Token $tokenCase -Language 'zh-CN'
+            $base = if ($responseVersion -eq 5) { 'https://example.test/local-executor' } else { 'http://example.test:8080/local-executor' }
+            $output = & $bootstrap -BaseUrl $base -Origin 'https://example.test' -ListenAddress '192.168.1.25' -Port 8321 -PublicUrl 'https://executor.example' -Token $tokenCase -Language 'zh-CN'
             if (-not $script:downloaded) { throw '未下载执行器' }
             if ($runtime -eq 'powershell' -and $output -cne '中文下载成功') { throw 'PowerShell 下载解析失败' }
             if ($runtime -eq 'python' -and (-not $script:executed -or (Test-Path -LiteralPath $script:downloadPath))) { throw 'Python 下载执行或临时目录清理失败' }

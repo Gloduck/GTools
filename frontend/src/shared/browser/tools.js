@@ -2,7 +2,7 @@ const string = {type: 'string'};
 const number = {type: 'number'};
 const ref = {type: 'string', description: 'Element reference from the latest snapshot of this document.'};
 const tab = {tab_id: string};
-const credentials = {type: 'array', items: string, description: 'Key names from load_credentials for the intended HTTPS page. Never print or return secrets.'};
+const credentials = {type: 'array', items: string, description: 'Key names from load_credentials for the intended page. Never print or return secrets.'};
 
 // 声明和转发共用操作清单，避免将其他页面参数传给宿主。
 export const cookieFields = {
@@ -23,7 +23,7 @@ export const browserTools = [
     tool('open', 'Open a URL in a new background tab, even if no tabs are open. Use its tab_id for subsequent calls or browser_tabs with action show to bring it to the front.', {url: string}, ['url']),
     tool('navigate', 'Navigate an external tab. goto needs a URL. Take a new snapshot after navigation.',
         {...tab, action: {type: 'string', enum: ['goto', 'back', 'forward', 'reload', 'stop']}, url: string}, ['tab_id', 'action']),
-    tool('cookies', 'Manage cookies for the current URL and exact host. Import uses one loaded Cookie header for the intended HTTPS host. Pass only its key in credentials. Import sets host-only HttpOnly cookies at / and returns the count. Verify login separately. List and clear only match unpartitioned cookies. Clearing can sign the user out. Set requires a non-secret name and value (empty string allowed). Delete requires name. Use path and domain to disambiguate duplicate names.',
+    tool('cookies', 'Manage cookies for the current URL and exact host. Import uses one loaded Cookie header for the intended host. Pass only its key in credentials. Import sets host-only HttpOnly cookies at / and returns the count. Verify login separately. List and clear only match unpartitioned cookies. Clearing can sign the user out. Set requires a non-secret name and value (empty string allowed). Delete requires name. Use path and domain to disambiguate duplicate names.',
         {...tab, action: {type: 'string', enum: [...Object.keys(cookieFields), 'import']}, name: string, value: string,
             credentials: {type: 'array', items: string, minItems: 1, maxItems: 1, description: 'Import only. One key from load_credentials containing a Cookie request header.'},
             path: {type: 'string', description: 'Defaults to / for set.'},

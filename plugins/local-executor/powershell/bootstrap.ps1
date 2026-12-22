@@ -14,7 +14,7 @@ function Get-LauncherText([string]$Chinese, [string]$English) {
 }
 if ($Token -and $Token -cnotmatch '\A[A-Za-z0-9_-]+\z') { throw (Get-LauncherText 'Token 只能包含字母、数字、下划线或连字符。' 'Token must contain only letters, digits, underscores or hyphens.') }
 $uri=[Uri]$BaseUrl
-if ($uri.Scheme -ne 'https' -and -not ($uri.Scheme -eq 'http' -and $uri.Host -in @('127.0.0.1','localhost'))) { throw (Get-LauncherText '请使用 HTTPS 下载脚本。' 'Use HTTPS for script downloads.') }
+if ($uri.Scheme -notin 'http','https') { throw (Get-LauncherText '资源地址必须使用 HTTP(S)' 'Expected an HTTP(S) asset URL') }
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 $python=$null
 $pythonArgs=@()
@@ -36,7 +36,7 @@ try {
     $response=Invoke-WebRequest -UseBasicParsing -Uri ($BaseUrl.TrimEnd('/')+'/'+$file) -TimeoutSec 30
     $downloadUri = $response.BaseResponse.ResponseUri
     if (-not $downloadUri) { $downloadUri = $response.BaseResponse.RequestMessage.RequestUri }
-    if (-not $downloadUri -or ($downloadUri.Scheme -ne 'https' -and -not ($downloadUri.Scheme -eq 'http' -and $downloadUri.Host -in @('127.0.0.1','localhost')))) { throw (Get-LauncherText '拒绝不安全的脚本下载重定向' 'Refusing an insecure script redirect') }
+    if ($downloadUri.Scheme -notin 'http','https') { throw (Get-LauncherText '脚本下载地址必须使用 HTTP(S)' 'Expected an HTTP(S) download URL') }
     # PS 5.1 对二进制 MIME 返回 byte[]；保存原始字节，避免数字列表和中文乱码。
     $bytes = $response.RawContentStream.ToArray()
     if ($bytes.Length -gt 524288) { throw (Get-LauncherText '执行器脚本过大' 'Executor script is too large') }

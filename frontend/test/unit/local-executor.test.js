@@ -51,7 +51,12 @@ test('场景：启动命令正确引用前端部署路径且不修改执行策�
     const ps = buildLocalStartupCommand({platform: 'windows', assetBase: 'https://tools.example/local-executor/', origin: 'https://tools.example'});
     assert.doesNotMatch(ps, /Sandbox/);
     assert.doesNotMatch(ps, /ExecutionPolicy|Set-ExecutionPolicy/);
-    assert.throws(() => buildLocalStartupCommand({platform: 'unix', assetBase: 'http://public.example/scripts', origin: 'http://public.example'}));
+    const origin = 'http://tools.example:8080';
+    for (const platform of ['unix', 'windows', 'android']) {
+        const command = buildLocalStartupCommand({platform, assetBase: origin + '/scripts', origin});
+        assert.ok(command.includes(origin + '/scripts/bootstrap'));
+        assert.throws(() => buildLocalStartupCommand({platform, assetBase: 'file:///scripts', origin}));
+    }
 });
 
 test('场景：自定义 token 校验、明文设置往返与部分连接信息回填', () => {

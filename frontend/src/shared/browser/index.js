@@ -87,7 +87,7 @@ async function importCookies({requested: [key], values}, send) {
     let imported = 0;
     for (const [name, value] of cookies) {
         try {
-            await send('cookies', {operation: 'set', name, value, secure: true, http_only: true});
+            await send('cookies', {operation: 'set', name, value, http_only: true});
             imported++;
         } catch (error) {
             if (error.name === 'AbortError') throw error;
@@ -155,7 +155,6 @@ export async function runBrowserTool(name, args, signal, images, options = {}) {
     if (state.error) throw Error(state.error);
     revision = state.revision;
     const result = {...state, summary: state.title || state.url};
-    if (selection && new URL(state.url).protocol !== 'https:') throw Error('Browser credentials require HTTPS');
     if (action === 'cookies') {
         if (args.action === 'import') return {...result, imported: await importCookies(selection, send)};
         return {...result, ...await send('cookies', cookieParams(args))};

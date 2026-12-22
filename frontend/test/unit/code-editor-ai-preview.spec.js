@@ -571,8 +571,8 @@ async function readFile(page, path, binary = false) {
     }, {path, binary});
 }
 
-async function connectBrowser(page) {
-    await page.evaluate(() => {
+async function connectBrowser(page, url = 'https://example.org/') {
+    await page.evaluate(url => {
         window.gtoolsBrowser = async (action, args) => {
             if (action === 'cookies') {
                 window.cookieRequest = args;
@@ -584,10 +584,10 @@ async function connectBrowser(page) {
                 const data = document.createElement('canvas').toDataURL().split(',')[1];
                 return {data, width: 300, height: 150};
             }
-            return {tab_id: 'sample', url: 'https://example.org/', revision: 1, title: 'Example'};
+            return {tab_id: 'sample', url, revision: 1, title: 'Example'};
         };
         window.dispatchEvent(new Event('gtools-browser-change'));
-    });
+    }, url);
 }
 
 test('浏览器助手按宿主能力启用，查看网页定位原标签，截图只通过图片传给模型', async ({page}) => {
@@ -632,7 +632,7 @@ test('按凭据名直接导入整串 Cookie，模型和对话不接收原文', a
     const {results} = await ai.run([['browser_cookies', {tab_id: 'sample', action: 'import', credentials: ['SITE']}]]);
     expect(results[0]).toMatchObject({ok: true, imported: 2});
     expect(await page.evaluate(() => window.cookieRequest)).toEqual({
-        tab_id: 'sample', revision: 1, operation: 'set', name: 'layout', value: secret, secure: true, http_only: true,
+        tab_id: 'sample', revision: 1, operation: 'set', name: 'layout', value: secret, http_only: true,
     });
     expect(JSON.stringify(ai.requests)).not.toContain('sample-private');
     await page.locator('.ai-tool-toggle').filter({hasText: 'browser_cookies'}).last().click();
@@ -653,18 +653,19 @@ test('Cookie 凭据缺失、格式错误或同名项有歧义时不写入任何�
     expect(JSON.stringify(ai.requests)).not.toContain('sample-private');
 });
 
-test('网页填表和表达式只使用本次声明的键，凭据不进入原始调用和默认结果', async ({page}) => {
+test('HTTP 网页填表和表达式只使用本次声明的键，凭据不进入原始调用和默认结果', async ({page}) => {
     const sample = 'sample-private-"\\${NAME}';
     const ai = await setup(page, {files: {'env.ini': `FIELD=${sample}\nOTHER=sample-hidden`}});
     const target = await page.context().newPage();
-    await target.route('https://example.org/', route => route.fulfill({
+    const url = 'http://example.org:8080/';
+    await target.route(url, route => route.fulfill({
         contentType: 'text/html', body: '<input aria-label="Field" type="password">',
     }));
-    await target.goto('https://example.org/');
+    await target.goto(url);
     await page.bringToFront();
     // 在独立页面执行与宿主收到的相同表达式，避免把目标页面状态混进编辑器。
     await page.exposeFunction('runOnTarget', script => target.evaluate(script));
-    await connectBrowser(page);
+    await connectBrowser(page, url);
     await page.evaluate(() => {
         const call = window.gtoolsBrowser;
         window.gtoolsBrowser = (action, args) => action === 'evaluate' ? window.runOnTarget(args.script) : call(action, args);

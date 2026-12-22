@@ -26,12 +26,12 @@ def executor_server(address='127.0.0.1', public_url='', token=''):
             thread.join()
 
 
-def request(executor, server, host=None, address=None, origin=ORIGIN, token=None):
+def request(executor, server, host=None, address=None, origin=ORIGIN, token=None, path='/v1/info'):
     client = http.client.HTTPConnection(address or server.server_address[0], server.server_port, timeout=5)
     headers = {'Origin': origin, 'Authorization': 'Bearer ' + (executor.token if token is None else token)}
     if host is not None:
         headers['Host'] = host
-    client.request('GET', '/v1/info', headers=headers)
+    client.request('GET', path, headers=headers)
     response = client.getresponse()
     status = response.status
     response.read()
@@ -76,8 +76,15 @@ class ExecutorNetworkTest(unittest.TestCase):
         except OSError as error:
             self.skipTest('当前环境未启用 IPv6 回环：' + str(error))
 
-    def test_拒绝带凭据路径或通配主机的访问入口(self):
-        for value in ['https://user:password@host', 'https://host/path', 'https://host?token=x', 'file:///tmp/a', 'http://0.0.0.0:80', 'http://[::]:80', 'http://host:0']:
+    def test_代理保留或移除访问前缀(self):
+        with executor_server(public_url='https://executor.example/team%20one/exec/') as (executor, server):
+            self.assertEqual(server.connection_url, 'https://executor.example/team%20one/exec')
+            self.assertEqual(request(executor, server, path='/team%20one/exec/v1/info'), 200)
+            self.assertEqual(request(executor, server), 200)
+            self.assertEqual(request(executor, server, path='/other/v1/info'), 404)
+
+    def test_拒绝带凭据或通配主机的访问入口(self):
+        for value in ['https://user:password@host', 'https://host/path#fragment', 'https://host?token=x', 'file:///tmp/a', 'http://0.0.0.0:80', 'http://[::]:80', 'http://host:0']:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 module.validate_public_url(value)
 

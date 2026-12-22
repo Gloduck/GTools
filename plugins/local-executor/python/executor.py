@@ -24,7 +24,7 @@ import threading
 import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 VERSION = 2
 MAX_BODY = 128 * 1024
@@ -584,14 +584,15 @@ class Task:
 def validate_public_url(value):
     p = urlsplit(value)
     if (p.scheme not in ('http', 'https') or not p.hostname or p.username or p.password
-            or p.path not in ('', '/') or p.query or p.fragment or '%' in p.netloc
+            or p.query or p.fragment or '%' in p.netloc
             or p.hostname in ('0.0.0.0', '::') or p.port == 0):
-        raise ValueError('--public-url must be a reachable HTTP(S) origin without credentials or paths')
+        raise ValueError('--public-url must be a reachable HTTP(S) URL without credentials, query or fragment')
     host = p.hostname.lower().encode('idna').decode('ascii')
     host = '[' + host + ']' if ':' in host else host
     port = p.port
     default = 443 if p.scheme == 'https' else 80
-    return p.scheme + '://' + host + (':' + str(port) if port and port != default else '')
+    path = quote(p.path.rstrip('/'), safe="/%:@!$&'()*+,;=-._~")
+    return p.scheme + '://' + host + (':' + str(port) if port and port != default else '') + path
 
 
 def url_hosts(url):
@@ -622,6 +623,7 @@ class Server(ThreadingHTTPServer):
         host = '[' + str(address) + ']' if address.version == 6 else str(address)
         self.listen_url = 'http://%s:%d' % (host, self.server_port)
         self.connection_url = public_url or self.listen_url
+        self.base_path = urlsplit(self.connection_url).path
         # 只接受显式配置的访问入口和实际绑定地址，不信任转发头或任意 Host。
         self.allowed_hosts = url_hosts(self.connection_url)
         if not address.is_unspecified:
@@ -689,8 +691,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.check_request(self.command == "OPTIONS")
             parsed = urlsplit(self.path)
-            task_match = re.fullmatch(r"/v1/tasks/([a-zA-Z0-9_-]{8,80})(/cancel)?", parsed.path)
-            known = parsed.path in ("/v1/info", "/v1/tasks") or task_match
+            # 反向代理可能保留访问前缀，也可能已经去掉。
+            path = parsed.path
+            if path.startswith(self.server.base_path + '/v1/'):
+                path = path[len(self.server.base_path):]
+            task_match = re.fullmatch(r"/v1/tasks/([a-zA-Z0-9_-]{8,80})(/cancel)?", path)
+            known = path in ("/v1/info", "/v1/tasks") or task_match
             if not known:
                 raise ApiError(404, "Unknown endpoint")
             if self.command == "OPTIONS":
@@ -717,9 +723,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = json.loads(raw)
                 if not isinstance(body, dict):
                     raise ApiError(400, "Expected an object")
-            if self.command == "GET" and parsed.path == "/v1/info":
+            if self.command == "GET" and path == "/v1/info":
                 result = self.server.executor.info()
-            elif self.command == "POST" and parsed.path == "/v1/tasks":
+            elif self.command == "POST" and path == "/v1/tasks":
                 result = self.server.executor.submit(body)
             elif task_match:
                 task = self.server.executor.get_task(task_match[1])

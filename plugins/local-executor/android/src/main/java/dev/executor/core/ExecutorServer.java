@@ -30,6 +30,7 @@ public final class ExecutorServer extends NanoHTTPD implements AutoCloseable {
     private static final int MAX_BODY = 131072;
     private static final Pattern TASK_ROUTE = Pattern.compile("/v1/tasks/([a-zA-Z0-9_-]{8,80})(/cancel)?");
     private final ExecutorConfig config;
+    private final String basePath;
     private final ShellRuntime shell;
     private final TerminalLog log;
     private final String token;
@@ -54,6 +55,7 @@ public final class ExecutorServer extends NanoHTTPD implements AutoCloseable {
     public ExecutorServer(ExecutorConfig config, ShellRuntime shell, PrintStream terminal) {
         super(config.listenAddress, config.port);
         this.config = config; this.shell = shell;
+        basePath = URI.create(config.publicUrl).getPath();
         byte[] secret = new byte[32]; new SecureRandom().nextBytes(secret);
         token = config.token.isEmpty() ? Base64.getUrlEncoder().withoutPadding().encodeToString(secret) : config.token;
         log = new TerminalLog(terminal, config.messages);
@@ -166,7 +168,9 @@ public final class ExecutorServer extends NanoHTTPD implements AutoCloseable {
     @Override public Response serve(IHTTPSession request) {
         try {
             authorize(request);
+            // 反向代理可能保留访问前缀，也可能已经去掉。
             String path = request.getUri();
+            if (path.startsWith(basePath + "/v1/")) path = path.substring(basePath.length());
             Matcher route = TASK_ROUTE.matcher(path);
             boolean taskRoute = route.matches();
             if (!path.equals("/v1/info") && !path.equals("/v1/tasks") && !taskRoute) throw new ApiException(404, "Unknown endpoint");

@@ -28,7 +28,7 @@ class PowerShellApiTest(unittest.TestCase):
             cls.bind_port = probe.getsockname()[1]
         cls.process = subprocess.Popen([POWERSHELL, '-NoLogo', '-NoProfile', '-File', str(SOURCE), '-Origin', ORIGIN,
                                         '-Cwd', cls.directory.name, '-ListenAddress', '127.0.0.2', '-Port', str(cls.bind_port),
-                                        '-PublicUrl', 'https://executor.example.test'],
+                                        '-PublicUrl', 'https://executor.example.test/team%20one/exec/'],
                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
         lines = queue.Queue()
         def read_lines():
@@ -78,7 +78,9 @@ class PowerShellApiTest(unittest.TestCase):
         return result
 
     def test_指定监听IP和HTTPS入口同时保留Host校验(self):
-        self.assertEqual(self.connection['url'], 'https://executor.example.test')
+        self.assertEqual(self.connection['url'], 'https://executor.example.test/team%20one/exec')
+        self.assertEqual(self.request('GET', '/team%20one/exec/v1/info')[0], 200)
+        self.assertEqual(self.request('GET', '/other/v1/info')[0], 404)
         self.assertEqual(self.request('GET', '/v1/info', headers={'Host': 'executor.example.test'})[0], 200)
         client = http.client.HTTPConnection('127.0.0.2', self.bind_port, timeout=15)
         try:

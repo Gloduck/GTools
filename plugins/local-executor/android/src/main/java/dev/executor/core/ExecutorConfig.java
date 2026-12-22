@@ -49,18 +49,21 @@ public final class ExecutorConfig {
         if (address.isAnyLocalAddress() && this.publicUrl.isEmpty()) throw new IllegalArgumentException("Wildcard listening requires --public-url");
     }
 
-    private static String validateUrl(String value, boolean reachable) {
+    private static String validateUrl(String value, boolean publicEndpoint) {
         try {
             URI uri = new URI(value);
             String host = uri.getHost();
             if (!("http".equals(uri.getScheme()) || "https".equals(uri.getScheme())) || host == null
                     || uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
-                    || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))
-                    || uri.getPort() == 0 || uri.getPort() > 65535 || value.contains("%")) throw new IllegalArgumentException();
+                    || uri.getPort() == 0 || uri.getPort() > 65535 || uri.getRawAuthority().contains("%")) throw new IllegalArgumentException();
+            String path = uri.getRawPath();
+            if (!publicEndpoint && !path.isEmpty() && !path.equals("/")) throw new IllegalArgumentException();
             String numericHost = host.replace("[", "").replace("]", "");
-            if (reachable && numericHost.matches("[0-9a-fA-F:.]+") && InetAddress.getByName(numericHost).isAnyLocalAddress()) throw new IllegalArgumentException();
-            return uri.getScheme() + "://" + uri.getRawAuthority();
-        } catch (Exception error) { throw new IllegalArgumentException("Expected an HTTP(S) origin without credentials, path or query"); }
+            if (publicEndpoint && numericHost.matches("[0-9a-fA-F:.]+") && InetAddress.getByName(numericHost).isAnyLocalAddress()) throw new IllegalArgumentException();
+            return uri.getScheme() + "://" + uri.getRawAuthority() + path.replaceFirst("/+$", "");
+        } catch (Exception error) {
+            throw new IllegalArgumentException(publicEndpoint ? "Invalid public HTTP(S) URL" : "Invalid HTTP(S) origin");
+        }
     }
 
     public static ExecutorConfig parse(String[] args) throws IOException {

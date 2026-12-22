@@ -67,6 +67,7 @@ public final class ExecutorTests {
                     : "测试环境：Linux JVM 共享协议；不代表 Android 实机通过。");
             tests.run("连接信息不泄露凭据", tests::testInfo);
             tests.run("认证来源与 Host 校验", tests::testAuthorization);
+            tests.run("代理保留或移除访问前缀", tests::testPublicPath);
             tests.run("自定义 token 校验与真实请求鉴权", tests::testCustomToken);
             tests.run("中英文日志不改变命令输出和协议状态", tests::testLogLanguage);
             tests.run("跨域预检及禁止额外请求头", tests::testPreflight);
@@ -123,6 +124,21 @@ public final class ExecutorTests {
         raw("GET", "/v1/info", headers("Host", "untrusted.example"), null).expect(403);
         raw("GET", "/v1/info", headers("Origin", "null"), null).expect(403);
         raw("GET", "/v1/info", headers("Authorization", ""), null).expect(401);
+    }
+
+    private void testPublicPath() throws Exception {
+        String previousEndpoint = endpoint, previousToken = token;
+        String url = "https://executor.example/team%20one/exec";
+        ExecutorConfig config = new ExecutorConfig(ORIGIN, "127.0.0.1", 0, directory, url + "/");
+        try (ExecutorServer proxy = new ExecutorServer(config, shell, new PrintStream(terminal, true, "UTF-8"))) {
+            proxy.startExecutor();
+            check(url.equals(proxy.connection().getString("url")), "访问子路径丢失");
+            endpoint = "http://127.0.0.1:" + proxy.getListeningPort();
+            token = proxy.connection().getString("token");
+            request("GET", "/team%20one/exec/v1/info", null).expect(200);
+            request("GET", "/v1/info", null).expect(200);
+            request("GET", "/other/v1/info", null).expect(404);
+        } finally { endpoint = previousEndpoint; token = previousToken; }
     }
 
     private void testCustomToken() throws Exception {

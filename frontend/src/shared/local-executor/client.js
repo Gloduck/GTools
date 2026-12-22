@@ -18,11 +18,11 @@ export function isLocalTaskFinished(task) {
 export function normalizeExecutorUrl(value) {
     if (typeof value !== 'string' || !/^https?:\/\//i.test(value.trim())) throw new Error('Executor address must be an HTTP or HTTPS URL');
     const url = new URL(value.trim());
-    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash || url.pathname !== '/' || url.port === '0'
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname || url.username || url.password || url.search || url.hash || url.port === '0'
         || ['0.0.0.0', '[::]'].includes(url.hostname)) {
-        throw new Error('Executor address must have a reachable host and no credentials, path, query or fragment');
+        throw new Error('Executor address must have a reachable host and no credentials, query or fragment');
     }
-    return url.origin;
+    return url.origin + url.pathname.replace(/\/+$/, '');
 }
 
 export function normalizeExecutorListenAddress(value = '127.0.0.1') {

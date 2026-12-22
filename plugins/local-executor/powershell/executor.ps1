@@ -25,8 +25,8 @@ $wildcard = $ListenAddress -in @('0.0.0.0','::')
 if ($listenIp.IsIPv6Multicast -or ($listenIp.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and $listenIp.GetAddressBytes()[0] -ge 224)) { throw 'ListenAddress must be a local unicast or wildcard IP address.' }
 if ($PublicUrl) {
     $publicUri = [Uri]$PublicUrl
-    if (-not $publicUri.IsAbsoluteUri -or $publicUri.Scheme -notin @('http','https') -or -not $publicUri.Host -or $publicUri.UserInfo -or $publicUri.AbsolutePath -ne '/' -or $publicUri.Query -or $publicUri.Fragment -or $publicUri.Host -in @('0.0.0.0','[::]') -or $publicUri.Port -eq 0 -or $PublicUrl.Contains('%')) { throw 'PublicUrl must be a reachable HTTP(S) origin without credentials or paths.' }
-    $PublicUrl = $publicUri.GetLeftPart([UriPartial]::Authority)
+    if (-not $publicUri.IsAbsoluteUri -or $publicUri.Scheme -notin @('http','https') -or -not $publicUri.Host -or $publicUri.UserInfo -or $publicUri.Query -or $publicUri.Fragment -or $publicUri.Host -in @('0.0.0.0','[::]') -or $publicUri.Port -eq 0 -or $publicUri.Authority.Contains('%')) { throw 'PublicUrl must be a reachable HTTP(S) URL without credentials, query or fragment.' }
+    $PublicUrl = $publicUri.GetLeftPart([UriPartial]::Path).TrimEnd('/')
 }
 if ($wildcard -and -not $PublicUrl) { throw 'PublicUrl is required when listening on all interfaces.' }
 
@@ -341,6 +341,7 @@ if (-not $Token) {
 $listenHost = if ($listenIp.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6) { "[$ListenAddress]" } else { $ListenAddress }
 $listenUrl = "http://${listenHost}:$Port"
 $baseUrl = if ($PublicUrl) { $PublicUrl } else { $listenUrl }
+$basePath = ([Uri]$baseUrl).AbsolutePath.TrimEnd('/')
 $allowedHosts = @(([Uri]$baseUrl).Authority.ToLowerInvariant())
 if (([Uri]$baseUrl).IsDefaultPort) { $allowedHosts += ([Uri]$baseUrl).Host.ToLowerInvariant()+':'+([Uri]$baseUrl).Port }
 if (-not $wildcard) {
@@ -423,7 +424,9 @@ try {
             if ($request.HttpMethod -ne 'OPTIONS') {
                 if ($request.Headers['Authorization'] -cne "Bearer $token") { Fail-Request 401 'Invalid connection credentials' }
             }
+            # 反向代理可能保留访问前缀，也可能已经去掉。
             $path = $request.Url.AbsolutePath
+            if ($path.StartsWith("$basePath/v1/", [StringComparison]::Ordinal)) { $path = $path.Substring($basePath.Length) }
             $taskPath = [regex]::Match($path,'^/v1/tasks/([a-zA-Z0-9_-]{8,80})(/cancel)?$')
             if ($path -notin @('/v1/info','/v1/tasks') -and -not $taskPath.Success) { Fail-Request 404 'Unknown endpoint' }
             if ($request.HttpMethod -eq 'OPTIONS') {

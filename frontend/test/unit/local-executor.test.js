@@ -24,12 +24,12 @@ test('场景：非法网络配置回退到默认值，免审批仅接受明确�
     assert.equal(normalizeLocalExecutorSettings({port: 0, autoApprove: true}).autoApprove, true);
 });
 
-test('场景：允许用户配置本机、局域网和远程入口，但拒绝地址内的凭据或路径', () => {
+test('场景：允许用户配置本机、局域网和远程入口，拒绝地址内的凭据、查询和片段', () => {
     assert.deepEqual(parseLocalConnection(JSON.stringify(connection)), connection);
     for (const url of ['https://executor.example', 'http://localhost:32100', 'http://192.168.1.2:32100', 'http://[::1]:32100', 'https://[2001:db8::1]:443']) {
         assert.equal(parseLocalConnection({...connection, url}).url, new URL(url).origin);
     }
-    for (const url of ['file:///etc/passwd', 'ftp://executor.example', '//executor.example', 'http://127.0.0.1:32100/other', 'http://user@127.0.0.1:32100', 'http://127.0.0.1:32100/#token', 'http://0.0.0.0:32100', 'http://[::]:32100', 'http://localhost:0']) {
+    for (const url of ['file:///etc/passwd', 'ftp://executor.example', '//executor.example', 'http://127.0.0.1:32100/other?key=a', 'http://user@127.0.0.1:32100', 'http://127.0.0.1:32100/#token', 'http://0.0.0.0:32100', 'http://[::]:32100', 'http://localhost:0']) {
         assert.throws(() => parseLocalConnection({...connection, url}));
     }
     assert.equal(parseLocalConnection({...connection, token: 'a'}).token, 'a');
@@ -100,6 +100,30 @@ test('场景：凭据仅放请求头，禁止重定向并原样传递输出游�
     assert.equal(request.options.credentials, 'omit');
     assert.equal(JSON.stringify(client), '{}');
     assert.throws(() => client.read('../info', 0));
+});
+
+test('场景：启动命令、握手和任务请求保留执行器访问子路径', async () => {
+    const base = 'https://executor.example/team%20one/exec';
+    for (const platform of ['unix', 'windows', 'android']) {
+        const command = buildLocalStartupCommand({platform, assetBase: 'https://tools.example/local-executor/',
+            origin: 'https://tools.example', publicUrl: base + '/'});
+        assert.ok(command.includes(`'${base}'`));
+    }
+    const requests = [];
+    const client = new LocalExecutorClient({...connection, url: base + '/'}, {fetchImpl: async (url, options) => {
+        requests.push([options.method, url]);
+        return Response.json({protocol_version: 2, default_cwd: '/', runtime: 'python'});
+    }});
+    await client.info();
+    await client.submit({id: 'task-12345'});
+    await client.read('task-12345', 8);
+    await client.cancel('task-12345');
+    assert.deepEqual(requests, [
+        ['GET', base + '/v1/info'],
+        ['POST', base + '/v1/tasks'],
+        ['GET', base + '/v1/tasks/task-12345?cursor=8&max_chars=5000'],
+        ['POST', base + '/v1/tasks/task-12345/cancel'],
+    ]);
 });
 
 test('场景：连接握手拒绝不兼容的协议', async () => {
@@ -185,7 +209,7 @@ test('场景：启动命令传递监听 IP、端口和 HTTPS 访问入口，不�
     assert.match(ps, /-ListenAddress '192\.168\.1\.10' -Port 8321 -Language 'en-US' -PublicUrl 'https:\/\/executor\.example'/);
     const sh = buildLocalStartupCommand({...common, platform: 'unix'});
     assert.match(sh, /'192\.168\.1\.10' 8321 'https:\/\/executor\.example' '' 'en-US'$/);
-    for (const patch of [{listenAddress: '127.0.0.1;id'}, {listenAddress: 'localhost'}, {listenAddress: '999.1.1.1'}, {port: -1}, {port: '80'}, {port: 1.2}, {port: 65536}, {publicUrl: 'https://host/path'}]) {
+    for (const patch of [{listenAddress: '127.0.0.1;id'}, {listenAddress: 'localhost'}, {listenAddress: '999.1.1.1'}, {port: -1}, {port: '80'}, {port: 1.2}, {port: 65536}, {publicUrl: 'https://host/path?token=x'}]) {
         assert.throws(() => buildLocalStartupCommand({...common, platform: 'unix', ...patch}));
     }
     assert.throws(() => buildLocalStartupCommand({...common, listenAddress: '0.0.0.0', publicUrl: ''}));
